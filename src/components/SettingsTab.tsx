@@ -35,6 +35,7 @@ import {
   History,
   UserCheck,
   Building2,
+  RotateCcw,
 } from 'lucide-react';
 
 interface SettingsTabProps {
@@ -70,7 +71,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onUpdateSystemSettings,
   onSeedSampleData,
 }) => {
-  const [subTab, setSubTab] = useState<'staff' | 'audit' | 'storage'>('staff');
+  const [subTab, setSubTab] = useState<'staff' | 'permissions' | 'audit' | 'storage'>('staff');
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -82,6 +83,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncingNow, setIsSyncingNow] = useState(false);
+  const [syncingRole, setSyncingRole] = useState<UserRole | null>(null);
 
   const [workshopName, setWorkshopName] = useState(systemSettings.workshopName);
   const [branchName, setBranchName] = useState(systemSettings.branchName);
@@ -338,19 +340,441 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     return true;
   });
 
-  const permissionItems: { key: keyof UserPermissions; label: string; group: string }[] = [
-    { key: 'canAccessDatHen', label: 'Truy cập tab Đặt Hẹn', group: 'Đặt Hẹn' },
-    { key: 'canCreateAppointments', label: 'Tạo lịch đặt hẹn mới', group: 'Đặt Hẹn' },
-    { key: 'canEditAppointments', label: 'Chỉnh sửa toàn bộ phiếu hẹn', group: 'Đặt Hẹn' },
-    { key: 'canDeleteAppointments', label: 'Xóa phiếu hẹn', group: 'Đặt Hẹn' },
-    { key: 'canAccessLeTan', label: 'Truy cập tab Lễ Tân', group: 'Lễ Tân' },
-    { key: 'canCheckInCars', label: 'Tiếp nhận xe vào xưởng & cấp thẻ', group: 'Lễ Tân' },
-    { key: 'canDeleteReception', label: 'Xóa lượt tiếp nhận xe', group: 'Lễ Tân' },
-    { key: 'canAccessCoVan', label: 'Truy cập tab Cố Vấn Dịch Vụ', group: 'Cố Vấn' },
-    { key: 'canUpdateVehicleStatus', label: 'Cập nhật trạng thái xe được phân công', group: 'Cố Vấn' },
-    { key: 'canSyncSheets', label: 'Đồng bộ / xuất báo cáo Google Sheets', group: 'Hệ Thống' },
-    { key: 'canAccessSettings', label: 'Quản trị Nhân Sự & Cài Đặt (Admin)', group: 'Hệ Thống' },
+  const PERMISSION_KEYS: Array<keyof UserPermissions> = [
+    'canAccessDatHen',
+    'canCreateAppointments',
+    'canEditAppointments',
+    'canDeleteAppointments',
+    'canAccessLeTan',
+    'canCheckInCars',
+    'canDeleteReception',
+    'canAccessCoVan',
+    'canUpdateVehicleStatus',
+    'canAccessReports',
+    'canSyncSheets',
+    'canAccessSettings',
   ];
+
+  const isPermissionsMatchingRoleStandard = (
+    perms: UserPermissions,
+    role: UserRole
+  ): boolean => {
+    const standard = DEFAULT_ROLE_PERMISSIONS[role];
+    return PERMISSION_KEYS.every((k) => Boolean(perms[k]) === Boolean(standard[k]));
+  };
+
+  const getDriftedAccountsForRole = (role: UserRole): UserAccount[] =>
+    userAccounts.filter(
+      (acc) =>
+        acc.role === role &&
+        acc.email.toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL &&
+        !isPermissionsMatchingRoleStandard(acc.permissions, role)
+    );
+
+  const totalDriftedAccounts = (['quan_ly', 'dat_hen', 'le_tan', 'co_van'] as UserRole[]).reduce(
+    (sum, r) => sum + getDriftedAccountsForRole(r).length,
+    0
+  );
+
+  const handleSyncRoleAccountsToStandard = async (role: UserRole) => {
+    const targets = getDriftedAccountsForRole(role);
+    if (targets.length === 0) return;
+
+    setSyncingRole(role);
+    setFeedbackMessage(null);
+    let updatedCount = 0;
+    try {
+      for (const acc of targets) {
+        await onSaveStaffAccount({
+          ...acc,
+          permissions: { ...DEFAULT_ROLE_PERMISSIONS[role] },
+          approvedBy: currentUser.email,
+        });
+        updatedCount += 1;
+      }
+      setFeedbackMessage({
+        type: 'success',
+        text: `Đã đồng bộ quyền chuẩn cho ${updatedCount} tài khoản thuộc nhóm ${getRoleBadge(role).label}.`,
+      });
+    } catch (err: any) {
+      setFeedbackMessage({
+        type: 'error',
+        text:
+          err?.message ||
+          `Đồng bộ bị gián đoạn sau ${updatedCount}/${targets.length} tài khoản.`,
+      });
+    } finally {
+      setSyncingRole(null);
+    }
+  };
+
+  const handleTogglePermission = (key: keyof UserPermissions, checked: boolean) => {
+    setFormPermissions((prev) => {
+      const next: UserPermissions = { ...prev, [key]: checked };
+
+      // Parent-child logical dependency rules to prevent invalid combinations
+      if (key === 'canAccessDatHen' && !checked) {
+        next.canCreateAppointments = false;
+        next.canEditAppointments = false;
+        next.canDeleteAppointments = false;
+      } else if (key === 'canCreateAppointments' && checked) {
+        next.canAccessDatHen = true;
+      } else if (key === 'canEditAppointments' && checked) {
+        next.canAccessDatHen = true;
+        next.canCreateAppointments = true;
+      } else if (key === 'canDeleteAppointments' && checked) {
+        next.canAccessDatHen = true;
+      }
+
+      if (key === 'canAccessLeTan' && !checked) {
+        next.canCheckInCars = false;
+        next.canDeleteReception = false;
+      } else if ((key === 'canCheckInCars' || key === 'canDeleteReception') && checked) {
+        next.canAccessLeTan = true;
+      }
+
+      if (key === 'canAccessCoVan' && !checked) {
+        next.canUpdateVehicleStatus = false;
+      } else if (key === 'canUpdateVehicleStatus' && checked) {
+        next.canAccessCoVan = true;
+      }
+
+      return next;
+    });
+  };
+
+  const getEffectivePermissionSummary = (perms: UserPermissions, role: UserRole) => {
+    const isRoleAdmin = role === 'quan_ly';
+
+    const datHenSummary = !perms.canAccessDatHen
+      ? 'Ẩn tab Đặt Hẹn'
+      : isRoleAdmin
+      ? 'Toàn quyền xem, tạo, duyệt, sửa, hủy & xóa vĩnh viễn lịch hẹn'
+      : perms.canEditAppointments
+      ? perms.canDeleteAppointments
+        ? 'Xem, tạo, sửa, xác nhận, đổi giờ, hủy & xóa lịch hẹn'
+        : 'Xem, tạo, sửa, xác nhận, đổi giờ & hủy lịch (trước khi xe check-in)'
+      : perms.canCreateAppointments
+      ? 'Xem lịch & tạo mới (trạng thái khóa cứng Chờ Xác Nhận), không sửa/hủy lịch đã có'
+      : 'Chỉ xem toàn bộ lịch hẹn';
+
+    const leTanSummary = !perms.canAccessLeTan
+      ? 'Ẩn tab Lễ Tân'
+      : isRoleAdmin
+      ? 'Toàn quyền tiếp nhận, điều phối Cố Vấn & xóa phiếu mọi trạng thái'
+      : perms.canCheckInCars
+      ? perms.canDeleteReception
+        ? 'Nhập xe, điều phối/thu hồi Cố Vấn (Mô Hình A) & xóa phiếu nhập nhầm ở Chờ Tiếp Nhận'
+        : 'Nhập xe, điều phối & thu hồi Cố Vấn (Mô Hình A), không xóa phiếu'
+      : 'Chỉ xem bảng tiếp nhận xe (không nhập, không chuyển Cố Vấn)';
+
+    const coVanSummary = !perms.canAccessCoVan
+      ? 'Ẩn tab Cố Vấn'
+      : isRoleAdmin
+      ? 'Toàn quyền theo dõi & cập nhật mọi xe của các Cố Vấn'
+      : perms.canUpdateVehicleStatus
+      ? 'Cập nhật tiến độ xe được giao đích danh, gọi nhận xe & trả hàng chờ (khóa sau Hoàn Thành)'
+      : 'Chỉ xem danh sách xe tại tab Cố Vấn';
+
+    const systemParts: string[] = [];
+    if (perms.canAccessReports) systemParts.push('Xem Báo Cáo Hiệu Suất & xuất CSV');
+    if (perms.canAccessSettings) systemParts.push('Quản trị Nhân Sự & Cài Đặt');
+    if (perms.canSyncSheets) systemParts.push('Đồng bộ Google Sheets');
+    const systemSummary =
+      systemParts.length > 0 ? systemParts.join(' · ') : 'Không có quyền báo cáo / cài đặt';
+
+    return [
+      { group: 'Đặt Hẹn', text: datHenSummary, active: perms.canAccessDatHen },
+      { group: 'Lễ Tân', text: leTanSummary, active: perms.canAccessLeTan },
+      { group: 'Cố Vấn', text: coVanSummary, active: perms.canAccessCoVan },
+      {
+        group: 'Hệ Thống',
+        text: systemSummary,
+        active: perms.canAccessReports || perms.canAccessSettings || perms.canSyncSheets,
+      },
+    ];
+  };
+
+  const permissionGroups: Array<{
+    id: string;
+    title: string;
+    subtitle: string;
+    items: Array<{ key: keyof UserPermissions; label: string; isParent?: boolean }>;
+  }> = [
+    {
+      id: 'dat_hen',
+      title: 'Đặt Hẹn',
+      subtitle: 'Lịch Ngày / Tuần / Tháng / Danh sách & chống trùng 4 tầng',
+      items: [
+        {
+          key: 'canAccessDatHen',
+          label: 'Xem, tìm kiếm & lọc toàn bộ lịch hẹn',
+          isParent: true,
+        },
+        {
+          key: 'canCreateAppointments',
+          label: 'Tạo lịch hẹn mới (tự khóa Chờ Xác Nhận nếu tắt quyền Sửa)',
+        },
+        {
+          key: 'canEditAppointments',
+          label: 'Sửa, xác nhận, đổi giờ & hủy lịch hẹn (trước khi check-in)',
+        },
+        {
+          key: 'canDeleteAppointments',
+          label: 'Xóa vĩnh viễn lịch hẹn (chỉ Quản Lý)',
+        },
+      ],
+    },
+    {
+      id: 'le_tan',
+      title: 'Lễ Tân (Mô Hình A)',
+      subtitle: 'Hàng chờ tiếp nhận & điều phối xe sang Cố Vấn',
+      items: [
+        {
+          key: 'canAccessLeTan',
+          label: 'Xem bảng tiếp nhận Lễ Tân (chỉ đọc nếu tắt quyền Tiếp nhận)',
+          isParent: true,
+        },
+        {
+          key: 'canCheckInCars',
+          label: 'Nhập xe, điều phối & thu hồi Cố Vấn (chỉ trước Đã Tiếp Nhận)',
+        },
+        {
+          key: 'canDeleteReception',
+          label: 'Xóa phiếu xe nhập nhầm (chỉ ở trạng thái Chờ Tiếp Nhận)',
+        },
+      ],
+    },
+    {
+      id: 'co_van',
+      title: 'Cố Vấn Dịch Vụ',
+      subtitle: 'Tiến độ sửa chữa & giao xe trong xưởng',
+      items: [
+        {
+          key: 'canAccessCoVan',
+          label: 'Truy cập tab Cố Vấn Dịch Vụ',
+          isParent: true,
+        },
+        {
+          key: 'canUpdateVehicleStatus',
+          label: 'Cập nhật tiến độ xe được giao, gọi nhận xe & trả hàng chờ',
+        },
+      ],
+    },
+    {
+      id: 'he_thong',
+      title: 'Hệ Thống & Dữ Liệu',
+      subtitle: 'Quản trị tài khoản & đồng bộ báo cáo',
+      items: [
+        {
+          key: 'canAccessReports',
+          label: 'Xem tab Báo Cáo Hiệu Suất & Xuất file CSV / Excel',
+        },
+        {
+          key: 'canAccessSettings',
+          label: 'Quản trị Nhân Sự, Phân Quyền & Nhật Ký (Quản Lý)',
+        },
+        {
+          key: 'canSyncSheets',
+          label: 'Đồng bộ / xuất báo cáo Google Sheets',
+        },
+      ],
+    },
+  ];
+
+  type MatrixCellTone = 'full' | 'limited' | 'locked';
+  interface MatrixCell {
+    label: string;
+    detail?: string;
+    tone: MatrixCellTone;
+  }
+
+  const ROLE_MATRIX_SECTIONS: Array<{
+    section: string;
+    rows: Array<{
+      feature: string;
+      quan_ly: MatrixCell;
+      dat_hen: MatrixCell;
+      le_tan: MatrixCell;
+      co_van: MatrixCell;
+    }>;
+  }> = [
+    {
+      section: '1. Đặt Hẹn (Lịch Ngày · Tuần · Tháng · Danh sách)',
+      rows: [
+        {
+          feature: 'Xem toàn bộ lịch hẹn, tìm kiếm & lọc',
+          quan_ly: { label: 'Toàn quyền', tone: 'full' },
+          dat_hen: { label: 'Có', tone: 'full' },
+          le_tan: { label: 'Có', tone: 'full' },
+          co_van: { label: 'Có', tone: 'full' },
+        },
+        {
+          feature: 'Tạo lịch hẹn mới & phân bổ khoang / khung giờ xưởng',
+          quan_ly: { label: 'Có', detail: 'Mặc định Đã Xác Nhận', tone: 'full' },
+          dat_hen: { label: 'Có', detail: 'Chọn Chờ / Đã Xác Nhận', tone: 'full' },
+          le_tan: {
+            label: 'Khóa Chờ Xác Nhận',
+            detail: 'Tự chọn khoang & thời lượng trống',
+            tone: 'limited',
+          },
+          co_van: {
+            label: 'Khóa Chờ Xác Nhận',
+            detail: 'Tự chọn khoang, mặc định tên mình',
+            tone: 'limited',
+          },
+        },
+        {
+          feature: 'Chỉnh sửa, xác nhận, đổi giờ & hủy lịch hẹn',
+          quan_ly: { label: 'Toàn quyền', detail: 'Mọi trạng thái', tone: 'full' },
+          dat_hen: {
+            label: 'Độc quyền duyệt',
+            detail: 'Chỉ trước khi xe check-in',
+            tone: 'limited',
+          },
+          le_tan: { label: 'Khóa', detail: 'Chỉ xem lịch đã tạo', tone: 'locked' },
+          co_van: { label: 'Khóa', detail: 'Chỉ xem lịch đã tạo', tone: 'locked' },
+        },
+        {
+          feature: 'Xóa vĩnh viễn lịch hẹn',
+          quan_ly: { label: 'Độc quyền', tone: 'full' },
+          dat_hen: { label: 'Khóa', tone: 'locked' },
+          le_tan: { label: 'Khóa', tone: 'locked' },
+          co_van: { label: 'Khóa', tone: 'locked' },
+        },
+      ],
+    },
+    {
+      section: '2. Lễ Tân & Tiếp Nhận Xe (Mô Hình A)',
+      rows: [
+        {
+          feature: 'Xem bảng xe tiếp nhận & hàng chờ xưởng',
+          quan_ly: { label: 'Toàn quyền', tone: 'full' },
+          dat_hen: { label: 'Chỉ xem', tone: 'limited' },
+          le_tan: { label: 'Có', tone: 'full' },
+          co_van: { label: 'Chỉ xem', tone: 'limited' },
+        },
+        {
+          feature: 'Nhập xe vào xưởng, điều phối & thu hồi Cố Vấn',
+          quan_ly: { label: 'Toàn quyền', tone: 'full' },
+          dat_hen: { label: 'Khóa', tone: 'locked' },
+          le_tan: {
+            label: 'Độc quyền vận hành',
+            detail: 'Khóa khi CV đã tiếp nhận',
+            tone: 'full',
+          },
+          co_van: { label: 'Khóa', tone: 'locked' },
+        },
+        {
+          feature: 'Xóa phiếu tiếp nhận xe',
+          quan_ly: { label: 'Mọi trạng thái', tone: 'full' },
+          dat_hen: { label: 'Khóa', tone: 'locked' },
+          le_tan: {
+            label: 'Giới hạn nhập nhầm',
+            detail: 'Chỉ ở Chờ Tiếp Nhận',
+            tone: 'limited',
+          },
+          co_van: { label: 'Khóa', tone: 'locked' },
+        },
+      ],
+    },
+    {
+      section: '3. Cố Vấn Dịch Vụ (Tiến Độ Xưởng)',
+      rows: [
+        {
+          feature: 'Truy cập tab Cố Vấn Dịch Vụ',
+          quan_ly: { label: 'Toàn quyền', tone: 'full' },
+          dat_hen: { label: 'Ẩn tab', tone: 'locked' },
+          le_tan: { label: 'Ẩn tab', tone: 'locked' },
+          co_van: { label: 'Có', tone: 'full' },
+        },
+        {
+          feature: 'Cập nhật tiến độ xe, gọi Lễ Tân nhận xe & trả hàng chờ',
+          quan_ly: { label: 'Toàn quyền', tone: 'full' },
+          dat_hen: { label: 'Khóa', tone: 'locked' },
+          le_tan: { label: 'Khóa', tone: 'locked' },
+          co_van: {
+            label: 'Độc quyền xe của mình',
+            detail: 'Tự đồng bộ HT · Khóa sau HT',
+            tone: 'limited',
+          },
+        },
+      ],
+    },
+    {
+      section: '4. Báo Cáo, Hệ Thống & Dữ Liệu',
+      rows: [
+        {
+          feature: 'Xem tab Báo Cáo Hiệu Suất Phòng Dịch Vụ & Xuất CSV/Excel',
+          quan_ly: { label: 'Mặc định Có', tone: 'full' },
+          dat_hen: { label: 'Khóa', detail: 'Quản Lý có thể bật riêng', tone: 'locked' },
+          le_tan: { label: 'Khóa', detail: 'Quản Lý có thể bật riêng', tone: 'locked' },
+          co_van: { label: 'Khóa', detail: 'Quản Lý có thể bật riêng', tone: 'locked' },
+        },
+        {
+          feature: 'Quản trị Nhân Sự, Phân Quyền & Nhật Ký hoạt động',
+          quan_ly: { label: 'Độc quyền', tone: 'full' },
+          dat_hen: { label: 'Ẩn tab', tone: 'locked' },
+          le_tan: { label: 'Ẩn tab', tone: 'locked' },
+          co_van: { label: 'Ẩn tab', tone: 'locked' },
+        },
+        {
+          feature: 'Đồng bộ & xuất báo cáo Google Sheets',
+          quan_ly: { label: 'Độc quyền', tone: 'full' },
+          dat_hen: { label: 'Khóa', tone: 'locked' },
+          le_tan: { label: 'Khóa', tone: 'locked' },
+          co_van: { label: 'Khóa', tone: 'locked' },
+        },
+      ],
+    },
+  ];
+
+  const ROLE_OVERVIEW_META: Array<{
+    role: UserRole;
+    title: string;
+    scope: string;
+  }> = [
+    {
+      role: 'quan_ly',
+      title: 'Quản Lý Xưởng',
+      scope: 'Toàn quyền điều hành, phê duyệt nhân sự, xóa dữ liệu và đồng bộ hệ thống.',
+    },
+    {
+      role: 'dat_hen',
+      title: 'Điều Phối Đặt Hẹn',
+      scope: 'Đầu mối duyệt, sửa, dời giờ & hủy lịch hẹn trước khi xe check-in; xem bảng Lễ Tân.',
+    },
+    {
+      role: 'le_tan',
+      title: 'Lễ Tân Tiếp Nhận',
+      scope: 'Điều phối xe vào xưởng theo Mô Hình A, xóa phiếu chờ nhập nhầm & tạo lịch Chờ XN.',
+    },
+    {
+      role: 'co_van',
+      title: 'Cố Vấn Dịch Vụ',
+      scope: 'Xử lý tiến độ xe được giao đích danh, tạo lịch Chờ XN (khóa sửa lịch đã tạo).',
+    },
+  ];
+
+  const renderMatrixCell = (cell: MatrixCell) => {
+    const toneClass =
+      cell.tone === 'full'
+        ? 'text-emerald-700 dark:text-emerald-400'
+        : cell.tone === 'limited'
+        ? 'text-blue-700 dark:text-blue-300'
+        : 'text-slate-400 dark:text-slate-500';
+
+    return (
+      <div className="leading-snug">
+        <div className={`text-xs font-semibold ${toneClass}`}>{cell.label}</div>
+        {cell.detail && (
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+            {cell.detail}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const formatTimestamp = (iso?: string) => {
     if (!iso) return 'Chưa đăng nhập';
@@ -407,20 +831,20 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </button>
           )}
 
-          <div className="flex items-center gap-1 bg-slate-100 dark:bg-[#0b1120] p-1 rounded-lg border border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-1 bg-slate-100 dark:bg-[#0b1120] p-1 rounded-lg border border-slate-200 dark:border-slate-800 flex-wrap">
             <button
               type="button"
               onClick={() => setSubTab('staff')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 subTab === 'staff'
                   ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Nhân Sự ({userAccounts.length})</span>
+              <span className="tabular-nums">Nhân Sự ({userAccounts.length})</span>
               {accessRequests.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-mono font-bold leading-none">
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-mono font-bold leading-none tabular-nums">
                   +{accessRequests.length}
                 </span>
               )}
@@ -428,21 +852,42 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <button
               type="button"
+              onClick={() => setSubTab('permissions')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                subTab === 'permissions'
+                  ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>Phân Quyền</span>
+              {totalDriftedAccounts > 0 && (
+                <span
+                  title={`Có ${totalDriftedAccounts} tài khoản lệch quyền chuẩn`}
+                  className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-mono font-bold leading-none tabular-nums"
+                >
+                  {totalDriftedAccounts}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSubTab('audit')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 subTab === 'audit'
                   ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               <History className="w-3.5 h-3.5" />
-              <span>Nhật Ký ({auditLogs.length})</span>
+              <span className="tabular-nums">Nhật Ký ({auditLogs.length})</span>
             </button>
 
             <button
               type="button"
               onClick={() => setSubTab('storage')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 subTab === 'storage'
                   ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -690,6 +1135,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                                   Cố Vấn
                                 </span>
                               )}
+                              {acc.permissions.canAccessReports && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px]">
+                                  Báo Cáo
+                                </span>
+                              )}
                               {acc.permissions.canSyncSheets && (
                                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
                                   Sheets
@@ -701,8 +1151,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-slate-500 mt-1">
-                              {enabledPermsCount}/11 quyền
+                            <div className="text-[10px] text-slate-500 mt-1 tabular-nums">
+                              {enabledPermsCount}/12 quyền
                             </div>
                           </td>
 
@@ -781,7 +1231,156 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 2: AUDIT LOG */}
+      {/* SUB-TAB 2: STANDARD ROLE PERMISSIONS MATRIX & ONE-CLICK SYNC */}
+      {subTab === 'permissions' && (
+        <div className="space-y-4">
+          {/* Block 1: 4 Role Overview Cards with Drift Detection & Bulk Sync */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            {ROLE_OVERVIEW_META.map((meta) => {
+              const roleAccounts = userAccounts.filter((acc) => acc.role === meta.role);
+              const driftedAccounts = getDriftedAccountsForRole(meta.role);
+              const standardCount = Object.values(DEFAULT_ROLE_PERMISSIONS[meta.role]).filter(
+                Boolean
+              ).length;
+              const isRoleSyncing = syncingRole === meta.role;
+
+              return (
+                <div
+                  key={meta.role}
+                  className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col justify-between gap-3.5"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        {meta.title}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRoleFilter(meta.role);
+                          setSubTab('staff');
+                        }}
+                        className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Xem nhân sự
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      <span>{roleAccounts.length} tài khoản</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{standardCount}/12 quyền chuẩn</span>
+                    </div>
+
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {meta.scope}
+                    </p>
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                    {driftedAccounts.length > 0 ? (
+                      <>
+                        <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                          {driftedAccounts.length} tài khoản lệch chuẩn
+                        </span>
+                        <button
+                          type="button"
+                          disabled={syncingRole !== null}
+                          onClick={() => handleSyncRoleAccountsToStandard(meta.role)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${isRoleSyncing ? 'animate-spin' : ''}`}
+                          />
+                          <span>{isRoleSyncing ? 'Đang đồng bộ...' : 'Đồng bộ chuẩn'}</span>
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        {roleAccounts.length === 0
+                          ? 'Chưa có tài khoản thuộc nhóm'
+                          : 'Tất cả tài khoản đã đúng chuẩn'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Block 2: Full 4-Role Permission Matrix Table */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Ma Trận Phân Quyền Chuẩn Theo Bộ Phận
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Đồng bộ đồng nhất giữa giao diện và quy tắc bảo mật Firestore. Ngoại lệ từng cá
+                  nhân chỉnh trực tiếp trong mục Nhân Sự.
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                  Có / Toàn quyền
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-blue-700 dark:text-blue-300">
+                  Giới hạn có điều kiện
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-slate-400 dark:text-slate-500">
+                  Khóa / Ẩn
+                </span>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse min-w-[780px]">
+                <thead className="bg-slate-50 dark:bg-[#141f33] text-slate-600 dark:text-slate-300 text-xs border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4 font-semibold w-[32%]">Chức Năng / Phạm Vi</th>
+                    <th className="py-3 px-4 font-semibold w-[17%]">Quản Lý</th>
+                    <th className="py-3 px-4 font-semibold w-[17%]">Đặt Hẹn</th>
+                    <th className="py-3 px-4 font-semibold w-[17%]">Lễ Tân</th>
+                    <th className="py-3 px-4 font-semibold w-[17%]">Cố Vấn</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
+                  {ROLE_MATRIX_SECTIONS.map((group) => (
+                    <React.Fragment key={group.section}>
+                      <tr className="bg-slate-50/90 dark:bg-[#0e1627]">
+                        <td
+                          colSpan={5}
+                          className="py-2.5 px-4 text-xs font-bold text-slate-800 dark:text-slate-200"
+                        >
+                          {group.section}
+                        </td>
+                      </tr>
+                      {group.rows.map((row) => (
+                        <tr
+                          key={row.feature}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/25 transition-colors"
+                        >
+                          <td className="py-3 px-4 text-xs font-medium text-slate-800 dark:text-slate-200 align-top">
+                            {row.feature}
+                          </td>
+                          <td className="py-3 px-4 align-top">{renderMatrixCell(row.quan_ly)}</td>
+                          <td className="py-3 px-4 align-top">{renderMatrixCell(row.dat_hen)}</td>
+                          <td className="py-3 px-4 align-top">{renderMatrixCell(row.le_tan)}</td>
+                          <td className="py-3 px-4 align-top">{renderMatrixCell(row.co_van)}</td>
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 3: AUDIT LOG */}
       {subTab === 'audit' && (
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
           <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -1141,43 +1740,110 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </div>
               </div>
 
-              {/* Granular Permissions Matrix */}
-              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 block">
-                  Quyền Chức Năng
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {permissionItems.map((item) => {
-                    const checked = formPermissions[item.key];
-                    return (
-                      <label
-                        key={item.key}
-                        className={`flex items-center gap-2.5 p-2.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                          checked
-                            ? 'bg-blue-50 dark:bg-blue-600/15 border-blue-200 dark:border-blue-500/40 text-slate-900 dark:text-white'
-                            : 'bg-slate-50 dark:bg-[#151f31] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) =>
-                            setFormPermissions((prev) => ({
-                              ...prev,
-                              [item.key]: e.target.checked,
-                            }))
+              {/* Granular Permissions Matrix (Grouped + Smart Summary + Standard Reset) */}
+              <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-white">
+                      Quyền Chức Năng Theo Nhóm
+                    </span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      · {Object.values(formPermissions).filter(Boolean).length}/12 quyền
+                    </span>
+                    {!isPermissionsMatchingRoleStandard(formPermissions, formRole) && (
+                      <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                        · Đang tùy chỉnh riêng
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isPermissionsMatchingRoleStandard(formPermissions, formRole)}
+                    onClick={() =>
+                      setFormPermissions({ ...DEFAULT_ROLE_PERMISSIONS[formRole] })
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#172235] hover:bg-blue-50 dark:hover:bg-blue-600/20 text-slate-700 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-45 disabled:cursor-not-allowed text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Khôi phục quyền chuẩn ({getRoleBadge(formRole).label})</span>
+                  </button>
+                </div>
+
+                {/* Live Effective Behavior Summary */}
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0e1627] border border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    Tóm tắt phạm vi thực thi sau khi lưu:
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px]">
+                    {getEffectivePermissionSummary(formPermissions, formRole).map((row) => (
+                      <div key={row.group} className="leading-snug">
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          {row.group}:{' '}
+                        </span>
+                        <span
+                          className={
+                            row.active
+                              ? 'text-slate-600 dark:text-slate-300'
+                              : 'text-slate-400 dark:text-slate-500'
                           }
-                          className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
-                        />
-                        <div className="leading-tight">
-                          <div className="font-semibold">{item.label}</div>
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                            {item.group}
-                          </div>
+                        >
+                          {row.text}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 4 Grouped Permission Sections */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {permissionGroups.map((group) => (
+                    <div
+                      key={group.id}
+                      className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] p-3 space-y-2"
+                    >
+                      <div className="pb-2 border-b border-slate-100 dark:border-slate-800/80">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white">
+                          {group.title}
                         </div>
-                      </label>
-                    );
-                  })}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {group.subtitle}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {group.items.map((item) => {
+                          const checked = formPermissions[item.key];
+                          return (
+                            <label
+                              key={item.key}
+                              className={`flex items-start gap-2.5 p-2 rounded-md text-xs cursor-pointer transition-colors ${
+                                checked
+                                  ? 'bg-blue-50/70 dark:bg-blue-600/15 text-slate-900 dark:text-white'
+                                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  handleTogglePermission(item.key, e.target.checked)
+                                }
+                                className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 shrink-0"
+                              />
+                              <span
+                                className={`leading-snug ${
+                                  item.isParent ? 'font-semibold' : 'font-medium'
+                                }`}
+                              >
+                                {item.label}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
 

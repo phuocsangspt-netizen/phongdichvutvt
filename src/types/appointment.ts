@@ -1,8 +1,9 @@
 export type ServiceType = 'Bảo Dưỡng' | 'Sửa Chữa' | 'Đồng Sơn' | 'BG BHểm' | 'Kiểm Tra' | 'Rửa Xe' | string;
 
 export type AppointmentStatus =
-  | 'Chờ Tiếp Nhận'
+  | 'Chờ Xác Nhận'
   | 'Đã Xác Nhận'
+  | 'Chờ Tiếp Nhận'
   | 'Đang Làm'
   | 'Hoàn Thành'
   | 'Đã Hủy';
@@ -46,6 +47,7 @@ export interface Appointment {
   bayId: string;
   bayName?: string;
   content: string;
+  cancelReason?: string;
   cardColor?: CardColor;
   createdByUid?: string;
   createdByEmail?: string;
@@ -127,6 +129,7 @@ export interface UserPermissions {
   canDeleteReception: boolean;
   canAccessCoVan: boolean;
   canUpdateVehicleStatus: boolean;
+  canAccessReports: boolean;
   canAccessSettings: boolean;
   canSyncSheets: boolean;
 }

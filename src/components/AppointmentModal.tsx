@@ -1,6 +1,23 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { X, Trash2, AlertCircle, Lock } from 'lucide-react';
-import { Appointment, CardColor, PriorityLevel, AppointmentStatus, ServiceAdvisor } from '../types/appointment';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import {
+  X,
+  Trash2,
+  AlertCircle,
+  Lock,
+  CheckCircle2,
+  Ban,
+  ArrowRightLeft,
+  Sparkles,
+  Wrench,
+} from 'lucide-react';
+import {
+  Appointment,
+  CardColor,
+  PriorityLevel,
+  AppointmentStatus,
+  ReceptionEntry,
+  ServiceAdvisor,
+} from '../types/appointment';
 import {
   ALL_TIME_SLOTS,
   AFTERNOON_SLOTS,
@@ -11,67 +28,84 @@ import {
   SERVICE_TYPE_OPTIONS,
   STATUS_OPTIONS,
 } from '../data/mockData';
-import { getLocalDateString, isSlotInPast } from '../utils/timeSlots';
+import {
+  doesDurationOverflowShift,
+  formatDateVN,
+  getLocalDateString,
+  intervalsOverlap,
+  isSlotInPast,
+  minutesToTime,
+  timeToMinutes,
+} from '../utils/timeSlots';
+import {
+  isActiveAppointmentRecord,
+  isTerminalReceptionStatus,
+  normalizePlateKey,
+} from '../services/firestoreService';
 
-const CONFIRMED_TIME_LOCKED_STATUSES: AppointmentStatus[] = [
-  'Đã Xác Nhận',
-  'Chờ Tiếp Nhận',
-  'Đang Làm',
-  'Hoàn Thành',
+const PRE_CHECKIN_STATUSES: AppointmentStatus[] = ['Chờ Xác Nhận', 'Đã Xác Nhận'];
+
+const CANCEL_REASON_PRESETS = [
+  'Khách bận / đổi kế hoạch',
+  'Khách hẹn lại ngày khác',
+  'Đặt nhầm thông tin',
+  'Không liên lạc được',
 ];
-
-function timeToMinutes(timeStr: string): number {
-  const [h, m] = timeStr.split(':').map(Number);
-  if (Number.isNaN(h) || Number.isNaN(m)) return -1;
-  return h * 60 + m;
-}
-
-function minutesToTime(totalMins: number): string {
-  const h = Math.floor(totalMins / 60);
-  const m = totalMins % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
 
 interface AppointmentModalProps {
   isOpen: boolean;
   appointment: Partial<Appointment> | null;
   existingAppointments?: Appointment[];
+  receptionEntries?: ReceptionEntry[];
   advisors: ServiceAdvisor[];
   selectedDate: string;
   defaultTimeSlot?: string;
   defaultBayId?: string;
   now?: Date;
   editMode?: 'full' | 'status_only' | 'read_only';
+  isAdmin?: boolean;
   canDelete?: boolean;
+  forcePendingConfirmOnCreate?: boolean;
+  currentStaffName?: string;
+  defaultAdvisorName?: string;
   onClose: () => void;
-  onSave: (appointment: Appointment) => void;
+  onSave: (appointment: Appointment) => Promise<void> | void;
   onDelete?: (id: string) => void;
+  onSwitchToAppointment?: (appointment: Appointment) => void;
 }
 
 export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   isOpen,
   appointment,
   existingAppointments = [],
+  receptionEntries = [],
   advisors,
   selectedDate,
   defaultTimeSlot = '14:00',
   defaultBayId,
   now = new Date(),
   editMode = 'full',
+  isAdmin = false,
   canDelete = false,
+  forcePendingConfirmOnCreate = false,
+  currentStaffName,
+  defaultAdvisorName,
   onClose,
   onSave,
   onDelete,
+  onSwitchToAppointment,
 }) => {
   const isEditing = Boolean(appointment && appointment.id);
-  const isReadOnly = isEditing && editMode === 'read_only';
-  const isStatusOnly = isEditing && editMode === 'status_only';
+  const isCreateStatusLocked = !isEditing && forcePendingConfirmOnCreate;
+  const existingStatus = appointment?.status as AppointmentStatus | undefined;
+  const isPreCheckIn = !isEditing || !existingStatus || PRE_CHECKIN_STATUSES.includes(existingStatus);
+
+  // Non-admin booking staff can only edit/reschedule/confirm/cancel while vehicle is pre-check-in
+  const isLockedAfterCheckIn = isEditing && !isAdmin && editMode === 'full' && !isPreCheckIn;
+  const isReadOnly = (isEditing && editMode === 'read_only') || isLockedAfterCheckIn;
+  const isStatusOnly = isEditing && !isReadOnly && editMode === 'status_only';
   const isGeneralFieldLocked = isReadOnly || isStatusOnly;
-  const isConfirmedTimeLocked =
-    isEditing &&
-    Boolean(appointment?.status) &&
-    CONFIRMED_TIME_LOCKED_STATUSES.includes(appointment!.status as AppointmentStatus);
-  const isTimeFieldLocked = isGeneralFieldLocked || isConfirmedTimeLocked;
+  const isTimeFieldLocked = isGeneralFieldLocked;
   const todayStr = getLocalDateString(now);
 
   const [licensePlate, setLicensePlate] = useState('');
@@ -80,7 +114,9 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const [customerName, setCustomerName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [bookingStaff, setBookingStaff] = useState('Nguyễn Văn Toàn');
-  const [status, setStatus] = useState<AppointmentStatus>('Đã Xác Nhận');
+  const [status, setStatus] = useState<AppointmentStatus>(
+    forcePendingConfirmOnCreate ? 'Chờ Xác Nhận' : 'Đã Xác Nhận'
+  );
   const [priority, setPriority] = useState<PriorityLevel>('Thường');
   const [location, setLocation] = useState('Vũng Tàu');
   const [appointmentDate, setAppointmentDate] = useState(selectedDate);
@@ -88,10 +124,15 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const [bayId, setBayId] = useState(defaultBayId || 'bay_bd_1');
   const [durationMinutes, setDurationMinutes] = useState<number>(30);
   const [content, setContent] = useState('');
+  const [cancelReason, setCancelReason] = useState('');
+  const [showCancelPanel, setShowCancelPanel] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const getStatusColorDot = (st: AppointmentStatus) => {
     switch (st) {
+      case 'Chờ Xác Nhận':
+        return 'bg-cyan-500';
       case 'Chờ Tiếp Nhận':
         return 'bg-blue-500';
       case 'Đã Xác Nhận':
@@ -109,6 +150,8 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
 
   const getCardColorByStatus = (st: AppointmentStatus): CardColor => {
     switch (st) {
+      case 'Chờ Xác Nhận':
+        return 'blue';
       case 'Chờ Tiếp Nhận':
         return 'blue';
       case 'Đã Xác Nhận':
@@ -132,11 +175,32 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     'BD LỚN 40.000km',
   ];
 
+  const lastInitializedSessionRef = useRef<string | null>(null);
+
   useEffect(() => {
+    if (!isOpen) {
+      lastInitializedSessionRef.current = null;
+      return;
+    }
+
+    const sessionKey = appointment?.id
+      ? `edit:${appointment.id}`
+      : `new:${selectedDate}:${defaultTimeSlot}:${defaultBayId || ''}`;
+
+    // Never wipe user input if this exact modal session is already open
+    if (lastInitializedSessionRef.current === sessionKey) {
+      return;
+    }
+    lastInitializedSessionRef.current = sessionKey;
+
     const firstAdvisorName = advisors[0]?.name || 'Cố Vấn Dịch Vụ';
+    const preferredAdvisorName =
+      defaultAdvisorName && advisors.some((a) => a.name === defaultAdvisorName)
+        ? defaultAdvisorName
+        : firstAdvisorName;
     if (appointment) {
       setLicensePlate(appointment.licensePlate || '');
-      setAdvisorName(appointment.advisorName || firstAdvisorName);
+      setAdvisorName(appointment.advisorName || preferredAdvisorName);
       setSelectedTypes(
         appointment.serviceTypes && appointment.serviceTypes.length > 0
           ? appointment.serviceTypes
@@ -145,7 +209,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       setCustomerName(appointment.customerName || '');
       setPhoneNumber(appointment.phoneNumber || '');
       setBookingStaff(appointment.bookingStaff || appointment.advisorName || firstAdvisorName);
-      setStatus(appointment.status || 'Đã Xác Nhận');
+      setStatus((appointment.status as AppointmentStatus) || 'Đã Xác Nhận');
       setPriority(appointment.priority || 'Thường');
       setLocation(appointment.location || 'Vũng Tàu');
       setAppointmentDate(appointment.appointmentDate || selectedDate);
@@ -153,14 +217,15 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       setBayId(appointment.bayId || defaultBayId || 'bay_bd_1');
       setDurationMinutes(appointment.durationMinutes || 30);
       setContent(appointment.content || '');
+      setCancelReason(appointment.cancelReason || '');
     } else {
       setLicensePlate('');
-      setAdvisorName(firstAdvisorName);
+      setAdvisorName(preferredAdvisorName);
       setSelectedTypes(['Bảo Dưỡng']);
       setCustomerName('');
       setPhoneNumber('');
-      setBookingStaff(firstAdvisorName);
-      setStatus('Đã Xác Nhận');
+      setBookingStaff(currentStaffName || preferredAdvisorName);
+      setStatus(forcePendingConfirmOnCreate ? 'Chờ Xác Nhận' : 'Đã Xác Nhận');
       setPriority('Thường');
       setLocation('Vũng Tàu');
       setAppointmentDate(selectedDate);
@@ -168,31 +233,76 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       setBayId(defaultBayId || 'bay_bd_1');
       setDurationMinutes(30);
       setContent('');
+      setCancelReason('');
     }
+    setShowCancelPanel(false);
+    setIsSaving(false);
     setError(null);
-  }, [appointment, isOpen, selectedDate, defaultTimeSlot, defaultBayId, advisors]);
+  }, [
+    appointment,
+    isOpen,
+    selectedDate,
+    defaultTimeSlot,
+    defaultBayId,
+    advisors,
+    forcePendingConfirmOnCreate,
+    currentStaffName,
+    defaultAdvisorName,
+  ]);
 
-  const conflictingAppointment = useMemo(() => {
-    if (!isOpen || isTimeFieldLocked) return null;
-    const startMin = timeToMinutes(appointmentTime);
+  // Layer 1A: Map every 30-min slot on (appointmentDate, bayId) to occupying appointment
+  const occupiedSlotMap = useMemo(() => {
+    const map: Record<string, Appointment> = {};
+    if (!isOpen) return map;
+    for (const apt of existingAppointments) {
+      if (apt.id === appointment?.id) continue;
+      if (apt.status === 'Đã Hủy') continue;
+      if (apt.appointmentDate !== appointmentDate || apt.bayId !== bayId) continue;
+      const startMin = timeToMinutes(apt.appointmentTime);
+      if (startMin < 0) continue;
+      const endMin = startMin + (apt.durationMinutes || 30);
+      for (const slot of ALL_TIME_SLOTS) {
+        const slotMin = timeToMinutes(slot);
+        if (slotMin >= startMin && slotMin < endMin) {
+          map[slot] = apt;
+        }
+      }
+    }
+    return map;
+  }, [isOpen, existingAppointments, appointment?.id, appointmentDate, bayId]);
+
+  // Layer 1B: Evaluate Bay+Time conflict for ANY duration (always active when editable & not cancelling)
+  const findBayConflictForDuration = (
+    dateStr: string,
+    timeStr: string,
+    targetBayId: string,
+    mins: number
+  ): Appointment | null => {
+    const startMin = timeToMinutes(timeStr);
     if (startMin < 0) return null;
-    const endMin = startMin + (durationMinutes || 30);
+    const endMin = startMin + (mins || 30);
 
     return (
       existingAppointments.find((apt) => {
         if (apt.id === appointment?.id) return false;
         if (apt.status === 'Đã Hủy') return false;
-        if (apt.appointmentDate !== appointmentDate) return false;
-        if (apt.bayId !== bayId) return false;
+        if (apt.appointmentDate !== dateStr) return false;
+        if (apt.bayId !== targetBayId) return false;
         const otherStart = timeToMinutes(apt.appointmentTime);
         if (otherStart < 0) return false;
         const otherEnd = otherStart + (apt.durationMinutes || 30);
-        return startMin < otherEnd && endMin > otherStart;
+        return intervalsOverlap(startMin, endMin, otherStart, otherEnd);
       }) || null
     );
+  };
+
+  const conflictingAppointment = useMemo(() => {
+    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    return findBayConflictForDuration(appointmentDate, appointmentTime, bayId, durationMinutes);
   }, [
     isOpen,
-    isTimeFieldLocked,
+    isGeneralFieldLocked,
+    status,
     existingAppointments,
     appointment?.id,
     appointmentDate,
@@ -200,6 +310,81 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     durationMinutes,
     bayId,
   ]);
+
+  const isShiftOverflow = useMemo(() => {
+    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return false;
+    return doesDurationOverflowShift(appointmentTime, durationMinutes);
+  }, [isOpen, isGeneralFieldLocked, status, appointmentTime, durationMinutes]);
+
+  // Layer 2 (Option 1 STRICT): Single active appointment per normalized license plate across all dates
+  const normalizedTypedPlate = normalizePlateKey(licensePlate);
+
+  const activePlateConflict = useMemo(() => {
+    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    if (normalizedTypedPlate.length < 3) return null;
+    return (
+      existingAppointments.find((apt) => {
+        if (apt.id === appointment?.id) return false;
+        if (!isActiveAppointmentRecord(apt, todayStr)) return false;
+        return normalizePlateKey(apt.licensePlate) === normalizedTypedPlate;
+      }) || null
+    );
+  }, [
+    isOpen,
+    isGeneralFieldLocked,
+    status,
+    normalizedTypedPlate,
+    existingAppointments,
+    appointment?.id,
+    todayStr,
+  ]);
+
+  // Informational alert: vehicle currently active in Reception/Advisor workshop today
+  const inWorkshopConflict = useMemo(() => {
+    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    if (normalizedTypedPlate.length < 3 || appointmentDate !== todayStr) return null;
+    return (
+      receptionEntries.find(
+        (rec) =>
+          !isTerminalReceptionStatus(rec.status) &&
+          normalizePlateKey(rec.licensePlate) === normalizedTypedPlate
+      ) || null
+    );
+  }, [
+    isOpen,
+    isGeneralFieldLocked,
+    status,
+    normalizedTypedPlate,
+    appointmentDate,
+    todayStr,
+    receptionEntries,
+  ]);
+
+  // Auto-suggest returning customer info when typing a known plate on new appointment
+  const returningCustomerMatch = useMemo(() => {
+    if (!isOpen || isEditing || activePlateConflict || normalizedTypedPlate.length < 4) return null;
+    const matches = existingAppointments
+      .filter((apt) => normalizePlateKey(apt.licensePlate) === normalizedTypedPlate)
+      .sort((a, b) =>
+        `${b.appointmentDate} ${b.appointmentTime}`.localeCompare(
+          `${a.appointmentDate} ${a.appointmentTime}`
+        )
+      );
+    return matches[0] || null;
+  }, [isOpen, isEditing, activePlateConflict, normalizedTypedPlate, existingAppointments]);
+
+  const allowedStatusOptions = useMemo<AppointmentStatus[]>(() => {
+    if (isCreateStatusLocked) return ['Chờ Xác Nhận'];
+    if (isAdmin) return STATUS_OPTIONS as AppointmentStatus[];
+    if (isStatusOnly) {
+      const base: AppointmentStatus[] = ['Chờ Tiếp Nhận', 'Đang Làm', 'Hoàn Thành'];
+      if (existingStatus && !base.includes(existingStatus)) {
+        return [existingStatus, ...base];
+      }
+      return base;
+    }
+    return ['Chờ Xác Nhận', 'Đã Xác Nhận', 'Đã Hủy'];
+  }, [isCreateStatusLocked, isAdmin, isStatusOnly, existingStatus]);
 
   if (!isOpen) return null;
 
@@ -236,47 +421,17 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!licensePlate.trim()) {
-      setError('Vui lòng nhập Biển Số xe');
-      return;
-    }
-
-    const finalDate =
-      isConfirmedTimeLocked && appointment?.appointmentDate
-        ? appointment.appointmentDate
-        : appointmentDate;
-    const finalTime =
-      isConfirmedTimeLocked && appointment?.appointmentTime
-        ? appointment.appointmentTime
-        : appointmentTime;
-    const finalDuration =
-      isConfirmedTimeLocked && appointment?.durationMinutes
-        ? appointment.durationMinutes
-        : durationMinutes;
-
-    if (!finalTime) {
-      setError('Vui lòng chọn Giờ Hẹn');
-      return;
-    }
-    if (!isConfirmedTimeLocked && isSlotDisabledInModal(finalDate, finalTime)) {
-      setError('Khung giờ này đã qua, không thể đặt hẹn. Vui lòng chọn ngày hoặc khung giờ khác!');
-      return;
-    }
-    if (!isTimeFieldLocked && conflictingAppointment) {
-      const cStart = timeToMinutes(conflictingAppointment.appointmentTime);
-      const cEnd = minutesToTime(cStart + (conflictingAppointment.durationMinutes || 30));
-      setError(
-        `Khung giờ bị trùng với xe ${conflictingAppointment.licensePlate} (${conflictingAppointment.appointmentTime} – ${cEnd}) ở cùng khoang. Vui lòng chọn thời lượng ngắn hơn hoặc khung giờ/khoang khác.`
-      );
-      return;
-    }
-
+  const buildPayload = (
+    overrideStatus?: AppointmentStatus,
+    overrideCancelReason?: string
+  ): Appointment => {
+    const finalStatus: AppointmentStatus = isCreateStatusLocked
+      ? 'Chờ Xác Nhận'
+      : overrideStatus || status;
     const selectedBay = SERVICE_BAYS.find((b) => b.id === bayId);
     const selectedAdvisor = advisors.find((a) => a.name === advisorName);
 
-    const payload: Appointment = {
+    return {
       id: appointment?.id || `apt-${Date.now()}`,
       licensePlate: licensePlate.toUpperCase().trim(),
       advisorName,
@@ -287,25 +442,99 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       customerName: customerName.trim() || 'KHÁCH HÀNG',
       phoneNumber: phoneNumber.trim(),
       bookingStaff: bookingStaff || advisorName,
-      status,
+      status: finalStatus,
       priority,
       location,
-      appointmentDate: finalDate,
-      appointmentTime: finalTime,
-      durationMinutes: finalDuration,
+      appointmentDate,
+      appointmentTime,
+      durationMinutes,
       bayId,
       bayName: selectedBay ? selectedBay.code : 'EM 01',
       content: content.trim() || 'BD NHỎ',
-      cardColor: getCardColorByStatus(status),
+      cancelReason:
+        finalStatus === 'Đã Hủy'
+          ? (overrideCancelReason ?? cancelReason).trim()
+          : undefined,
+      cardColor: getCardColorByStatus(finalStatus),
       createdAt: appointment?.createdAt,
       createdByUid: appointment?.createdByUid,
       createdByEmail: appointment?.createdByEmail,
       createdByName: appointment?.createdByName,
       updatedAt: new Date().toISOString(),
     };
+  };
 
-    onSave(payload);
-    onClose();
+  const persistAppointment = async (payload: Appointment) => {
+    setIsSaving(true);
+    setError(null);
+    try {
+      await onSave(payload);
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || 'Không thể lưu lịch hẹn. Vui lòng kiểm tra lại thông tin.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isReadOnly || isSaving) return;
+
+    if (!licensePlate.trim()) {
+      setError('Vui lòng nhập Biển Số xe');
+      return;
+    }
+
+    if (!appointmentTime) {
+      setError('Vui lòng chọn Giờ Hẹn');
+      return;
+    }
+
+    if (status !== 'Đã Hủy' && !isGeneralFieldLocked) {
+      if (isSlotDisabledInModal(appointmentDate, appointmentTime)) {
+        setError('Khung giờ này đã qua, không thể đặt hẹn. Vui lòng chọn ngày hoặc khung giờ khác!');
+        return;
+      }
+      if (isShiftOverflow) {
+        setError(
+          `Thời lượng ${durationMinutes} phút lúc ${appointmentTime} vượt quá giờ kết thúc ca làm việc (11:30 sáng / 16:30 chiều). Vui lòng chọn thời lượng ngắn hơn hoặc khung giờ sớm hơn.`
+        );
+        return;
+      }
+      if (conflictingAppointment) {
+        const cStart = timeToMinutes(conflictingAppointment.appointmentTime);
+        const cEnd = minutesToTime(cStart + (conflictingAppointment.durationMinutes || 30));
+        setError(
+          `Khung giờ bị trùng với xe ${conflictingAppointment.licensePlate} (${conflictingAppointment.appointmentTime} – ${cEnd}) ở cùng khoang. Vui lòng chọn khung giờ hoặc khoang khác.`
+        );
+        return;
+      }
+      if (activePlateConflict) {
+        setError(
+          `Xe ${activePlateConflict.licensePlate} đã có lịch hẹn lúc ${activePlateConflict.appointmentTime} ngày ${formatDateVN(
+            activePlateConflict.appointmentDate
+          )} (Khoang ${activePlateConflict.bayName || activePlateConflict.bayId}). Vui lòng bấm "Mở / Dời Lịch Cũ" thay vì tạo trùng.`
+        );
+        return;
+      }
+    }
+
+    await persistAppointment(buildPayload());
+  };
+
+  const handleQuickConfirm = async () => {
+    if (isReadOnly || isSaving || !isEditing) return;
+    if (conflictingAppointment || isShiftOverflow || activePlateConflict) {
+      setError('Lịch hẹn hiện có xung đột khoang hoặc biển số — vui lòng kiểm tra trước khi xác nhận.');
+      return;
+    }
+    await persistAppointment(buildPayload('Đã Xác Nhận'));
+  };
+
+  const handleConfirmCancel = async () => {
+    if (isReadOnly || isSaving || !isEditing) return;
+    await persistAppointment(buildPayload('Đã Hủy', cancelReason));
   };
 
   const inputClass =
@@ -314,6 +543,11 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const labelClass =
     'block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5';
 
+  const hasBlockingConflict =
+    !isGeneralFieldLocked &&
+    status !== 'Đã Hủy' &&
+    Boolean(conflictingAppointment || isShiftOverflow || activePlateConflict);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 dark:bg-black/75 backdrop-blur-sm overflow-y-auto">
       <div
@@ -321,25 +555,48 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
         role="dialog"
       >
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#162032]">
-          <div className="flex items-center gap-2.5">
-            <div className="w-2 h-5 bg-blue-600 dark:bg-blue-500 rounded-xs" />
-            <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-              {isEditing ? 'Chi Tiết & Cập Nhật Hẹn' : 'Đặt Hẹn Mới'}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#162032] gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-2 h-5 bg-blue-600 dark:bg-blue-500 rounded-xs shrink-0" />
+            <h2 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white truncate">
+              {isEditing ? 'Chi Tiết, Dời Lịch & Cập Nhật Hẹn' : 'Đặt Hẹn Mới'}
             </h2>
           </div>
-          <button
-            onClick={onClose}
-            type="button"
-            className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isEditing && !isGeneralFieldLocked && status === 'Chờ Xác Nhận' && (
+              <button
+                type="button"
+                disabled={isSaving || hasBlockingConflict}
+                onClick={handleQuickConfirm}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Xác Nhận Hẹn
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              type="button"
+              className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Modal Body Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {isReadOnly && (
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+          {isLockedAfterCheckIn && (
+            <div className="p-3 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 rounded-lg text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
+              <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                Lịch hẹn đang ở trạng thái <strong>{existingStatus}</strong> (đã vào quy trình xưởng / đã kết thúc) — chế độ chỉ xem đối với nhân viên Đặt Hẹn.
+              </span>
+            </div>
+          )}
+
+          {isReadOnly && !isLockedAfterCheckIn && (
             <div className="p-3 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-300 text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
               <span>Chế độ chỉ xem.</span>
@@ -356,9 +613,86 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
           )}
 
           {error && (
-            <div className="p-3 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 rounded-lg text-red-700 dark:text-red-300 text-sm flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
+            <div className="p-3 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 rounded-lg text-red-700 dark:text-red-300 text-sm flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {/* Option 1 Strict Active Plate Conflict Card */}
+          {activePlateConflict && (
+            <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/50 rounded-xl space-y-2">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="flex items-start gap-2 text-xs text-red-800 dark:text-red-200">
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-red-900 dark:text-red-100">
+                      Xe {activePlateConflict.licensePlate} đã có lịch hẹn hiệu lực!
+                    </div>
+                    <div className="mt-0.5 leading-relaxed">
+                      Lịch hiện có:{' '}
+                      <strong className="font-mono">
+                        {activePlateConflict.appointmentTime} ngày{' '}
+                        {formatDateVN(activePlateConflict.appointmentDate)}
+                      </strong>{' '}
+                      · Khoang <strong>{activePlateConflict.bayName || activePlateConflict.bayId}</strong> · CV{' '}
+                      <strong>{activePlateConflict.advisorName}</strong> ·{' '}
+                      <span className="font-semibold">{activePlateConflict.status}</span>
+                    </div>
+                    <div className="text-[11px] text-red-700/90 dark:text-red-300/90 mt-1">
+                      Theo quy tắc chống trùng, mỗi xe chỉ giữ 1 lịch hẹn chờ — vui lòng mở và dời lịch cũ.
+                    </div>
+                  </div>
+                </div>
+                {onSwitchToAppointment && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchToAppointment(activePlateConflict)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg shrink-0 transition-colors cursor-pointer"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    {forcePendingConfirmOnCreate ? 'Xem Lịch Đã Có' : 'Mở / Dời Lịch Cũ'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Vehicle currently in workshop today notice */}
+          {!activePlateConflict && inWorkshopConflict && (
+            <div className="p-3 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 rounded-lg text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                Lưu ý: Xe <strong>{inWorkshopConflict.licensePlate}</strong> hiện đang có mặt trong xưởng hôm nay (
+                <strong>{inWorkshopConflict.status}</strong>
+                {inWorkshopConflict.advisorName ? ` · CV: ${inWorkshopConflict.advisorName}` : ''}).
+              </span>
+            </div>
+          )}
+
+          {/* Returning customer quick-fill */}
+          {returningCustomerMatch && (!customerName.trim() || !phoneNumber.trim()) && (
+            <div className="p-2.5 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-lg flex items-center justify-between gap-2 flex-wrap text-xs">
+              <div className="flex items-center gap-2 text-blue-800 dark:text-blue-200">
+                <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>
+                  Khách cũ: <strong>{returningCustomerMatch.customerName}</strong>
+                  {returningCustomerMatch.phoneNumber ? ` · ${returningCustomerMatch.phoneNumber}` : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!customerName.trim()) setCustomerName(returningCustomerMatch.customerName);
+                  if (!phoneNumber.trim() && returningCustomerMatch.phoneNumber) {
+                    setPhoneNumber(returningCustomerMatch.phoneNumber);
+                  }
+                  if (returningCustomerMatch.location) setLocation(returningCustomerMatch.location);
+                }}
+                className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-semibold text-[11px] cursor-pointer"
+              >
+                Điền nhanh thông tin
+              </button>
             </div>
           )}
 
@@ -372,7 +706,10 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                 type="text"
                 value={licensePlate}
                 disabled={isGeneralFieldLocked}
-                onChange={(e) => setLicensePlate(e.target.value.toUpperCase())}
+                onChange={(e) => {
+                  setLicensePlate(e.target.value.toUpperCase());
+                  setError(null);
+                }}
                 placeholder="VD: 51M-364.64"
                 required
                 className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-slate-700/90 rounded-lg text-slate-900 dark:text-white font-mono text-base font-bold placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 tracking-wider disabled:opacity-60 disabled:cursor-not-allowed"
@@ -380,7 +717,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
             </div>
 
             <div>
-              <label className={labelClass}>Cố Vấn</label>
+              <label className={labelClass}>Cố Vấn Dự Kiến</label>
               <select
                 value={advisorName}
                 disabled={isGeneralFieldLocked}
@@ -404,7 +741,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
 
           {/* Row 2: Loại Hình */}
           <div>
-            <label className={labelClass}>Loại Hình</label>
+            <label className={labelClass}>Loại Dịch Vụ</label>
             <div
               className={`flex flex-wrap items-center gap-2 p-2 bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-slate-700/90 rounded-lg min-h-[44px] ${
                 isGeneralFieldLocked ? 'opacity-60' : ''
@@ -486,17 +823,32 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
             </div>
 
             <div>
-              <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                <span>Trạng Thái</span>
-                <span className={`w-2.5 h-2.5 rounded-full ${getStatusColorDot(status)}`} />
+              <label className="flex items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                <span className="flex items-center gap-2">
+                  <span>Trạng Thái</span>
+                  <span className={`w-2.5 h-2.5 rounded-full ${getStatusColorDot(status)}`} />
+                </span>
+                {isCreateStatusLocked && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold normal-case tracking-normal text-cyan-700 dark:text-cyan-300">
+                    <Lock className="w-3 h-3" />
+                    Chờ Đặt Hẹn xác nhận
+                  </span>
+                )}
               </label>
               <select
-                value={status}
-                disabled={isReadOnly}
-                onChange={(e) => setStatus(e.target.value as AppointmentStatus)}
+                value={isCreateStatusLocked ? 'Chờ Xác Nhận' : status}
+                disabled={isReadOnly || isCreateStatusLocked}
+                onChange={(e) => {
+                  if (isCreateStatusLocked) return;
+                  setStatus(e.target.value as AppointmentStatus);
+                  setError(null);
+                }}
                 className={inputClass}
               >
-                {STATUS_OPTIONS.map((st) => (
+                {!allowedStatusOptions.includes(status) && !isCreateStatusLocked && (
+                  <option value={status}>{status}</option>
+                )}
+                {allowedStatusOptions.map((st) => (
                   <option key={st} value={st}>
                     {st}
                   </option>
@@ -504,6 +856,37 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
               </select>
             </div>
           </div>
+
+          {/* Cancel Reason input whenever status === 'Đã Hủy' */}
+          {status === 'Đã Hủy' && (
+            <div className="p-3 bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-800/60 rounded-lg space-y-2">
+              <label className="block text-xs font-bold uppercase tracking-wider text-red-700 dark:text-red-300">
+                Lý Do Hủy Lịch Hẹn
+              </label>
+              <input
+                type="text"
+                value={cancelReason}
+                disabled={isReadOnly}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="Nhập lý do hủy hẹn (VD: Khách bận, đổi ngày khác...)"
+                className={inputClass}
+              />
+              {!isReadOnly && (
+                <div className="flex flex-wrap gap-1.5">
+                  {CANCEL_REASON_PRESETS.map((reason) => (
+                    <button
+                      key={reason}
+                      type="button"
+                      onClick={() => setCancelReason(reason)}
+                      className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-red-200 dark:border-red-800/50 text-[11px] text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 cursor-pointer"
+                    >
+                      {reason}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Row 5: Ưu Tiên & Khu Vực */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -544,11 +927,11 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                <span>Ngày Giờ Hẹn</span>
-                {isConfirmedTimeLocked && (
+                <span>Ngày & Giờ Hẹn (Dời Lịch)</span>
+                {isTimeFieldLocked && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-semibold normal-case tracking-normal text-amber-600 dark:text-amber-300">
                     <Lock className="w-3 h-3" />
-                    Đã khóa thời gian
+                    Đã khóa
                   </span>
                 )}
               </label>
@@ -557,7 +940,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                   type="date"
                   value={appointmentDate}
                   disabled={isTimeFieldLocked}
-                  min={isEditing ? undefined : todayStr}
+                  min={isAdmin ? undefined : todayStr}
                   onChange={(e) => handleDateInputChange(e.target.value)}
                   className="w-full px-3 py-2.5 bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-slate-700/90 rounded-lg text-slate-900 dark:text-white text-sm focus:outline-none focus:border-blue-500 font-mono disabled:opacity-60 disabled:cursor-not-allowed"
                 />
@@ -570,22 +953,34 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                   }}
                   className="w-full px-3 py-2.5 bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-slate-700/90 rounded-lg text-slate-900 dark:text-white text-sm focus:outline-none focus:border-blue-500 font-mono disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  <optgroup label="Sáng">
+                  <optgroup label="Sáng (08:00 – 11:30)">
                     {MORNING_SLOTS.map((slot) => {
-                      const disabled = isSlotDisabledInModal(appointmentDate, slot);
+                      const past = isSlotDisabledInModal(appointmentDate, slot);
+                      const occupied = occupiedSlotMap[slot];
+                      const disabled = past || Boolean(occupied);
                       return (
                         <option key={slot} value={slot} disabled={disabled}>
-                          {disabled ? `${slot} (Đã qua)` : slot}
+                          {past
+                            ? `${slot} (Đã qua)`
+                            : occupied
+                            ? `${slot} (Kín: ${occupied.licensePlate})`
+                            : slot}
                         </option>
                       );
                     })}
                   </optgroup>
-                  <optgroup label="Chiều">
+                  <optgroup label="Chiều (13:00 – 16:30)">
                     {AFTERNOON_SLOTS.map((slot) => {
-                      const disabled = isSlotDisabledInModal(appointmentDate, slot);
+                      const past = isSlotDisabledInModal(appointmentDate, slot);
+                      const occupied = occupiedSlotMap[slot];
+                      const disabled = past || Boolean(occupied);
                       return (
                         <option key={slot} value={slot} disabled={disabled}>
-                          {disabled ? `${slot} (Đã qua)` : slot}
+                          {past
+                            ? `${slot} (Đã qua)`
+                            : occupied
+                            ? `${slot} (Kín: ${occupied.licensePlate})`
+                            : slot}
                         </option>
                       );
                     })}
@@ -599,7 +994,10 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
               <select
                 value={bayId}
                 disabled={isGeneralFieldLocked}
-                onChange={(e) => setBayId(e.target.value)}
+                onChange={(e) => {
+                  setBayId(e.target.value);
+                  setError(null);
+                }}
                 className={inputClass}
               >
                 {SERVICE_BAYS.map((bay) => (
@@ -615,51 +1013,68 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
           <div>
             <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
               <span>Thời Lượng Dự Kiến</span>
-              {isConfirmedTimeLocked && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-semibold normal-case tracking-normal text-amber-600 dark:text-amber-300">
-                  <Lock className="w-3 h-3" />
-                  Đã khóa thời lượng
-                </span>
-              )}
+              <span className="text-[11px] font-mono normal-case text-slate-500 dark:text-slate-400">
+                {appointmentTime} –{' '}
+                {minutesToTime(timeToMinutes(appointmentTime) + (durationMinutes || 30))}
+              </span>
             </label>
             <div className="grid grid-cols-4 gap-2">
-              {[30, 60, 90, 120].map((mins) => (
-                <button
-                  key={mins}
-                  type="button"
-                  disabled={isTimeFieldLocked}
-                  onClick={() => {
-                    if (!isTimeFieldLocked) {
-                      setDurationMinutes(mins);
-                      setError(null);
+              {[30, 60, 90, 120].map((mins) => {
+                const overflows = doesDurationOverflowShift(appointmentTime, mins);
+                const bayHit = findBayConflictForDuration(
+                  appointmentDate,
+                  appointmentTime,
+                  bayId,
+                  mins
+                );
+                const optionBlocked =
+                  !isTimeFieldLocked && status !== 'Đã Hủy' && (overflows || Boolean(bayHit));
+
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    disabled={isTimeFieldLocked || optionBlocked}
+                    title={
+                      overflows
+                        ? 'Vượt quá giờ kết thúc ca (11:30 / 16:30)'
+                        : bayHit
+                        ? `Đụng lịch xe ${bayHit.licensePlate} lúc ${bayHit.appointmentTime}`
+                        : `${mins} phút`
                     }
-                  }}
-                  className={`py-2 px-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                    durationMinutes === mins
-                      ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
-                      : 'bg-slate-50 dark:bg-[#1a2538] border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {mins} phút
-                </button>
-              ))}
+                    onClick={() => {
+                      if (!isTimeFieldLocked && !optionBlocked) {
+                        setDurationMinutes(mins);
+                        setError(null);
+                      }
+                    }}
+                    className={`py-2 px-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      durationMinutes === mins
+                        ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                        : 'bg-slate-50 dark:bg-[#1a2538] border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {mins} phút
+                  </button>
+                );
+              })}
             </div>
 
-            {isConfirmedTimeLocked && (
-              <div className="mt-2 p-2.5 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-lg text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
-                <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            {isShiftOverflow && (
+              <div className="mt-2 p-2.5 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 rounded-lg text-red-700 dark:text-red-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                 <span>
-                  Trạng thái <strong>{appointment?.status}</strong> — thời gian hẹn đã khóa để tránh ảnh hưởng xe phía sau.
+                  Thời lượng <strong>{durationMinutes} phút</strong> lúc <strong>{appointmentTime}</strong> vượt quá giờ kết thúc ca (11:30 sáng / 16:30 chiều). Hãy chọn thời lượng ngắn hơn hoặc khung giờ sớm hơn.
                 </span>
               </div>
             )}
 
-            {!isTimeFieldLocked && conflictingAppointment && (
+            {conflictingAppointment && (
               <div className="mt-2 p-2.5 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 rounded-lg text-red-700 dark:text-red-200 text-xs flex items-center gap-2">
                 <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                 <span>
-                  Trùng lịch với xe <strong>{conflictingAppointment.licensePlate}</strong> lúc{' '}
-                  <strong>{conflictingAppointment.appointmentTime}</strong> ({conflictingAppointment.durationMinutes} phút) ở cùng khoang.
+                  Trùng khoang với xe <strong>{conflictingAppointment.licensePlate}</strong> lúc{' '}
+                  <strong>{conflictingAppointment.appointmentTime}</strong> ({conflictingAppointment.durationMinutes} phút).
                 </span>
               </div>
             )}
@@ -692,24 +1107,81 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
             )}
           </div>
 
-          {/* Form Actions */}
-          <div className="flex items-center justify-between pt-4 border-t border-slate-200 dark:border-slate-800">
-            {isEditing && canDelete && !isReadOnly && onDelete ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (appointment?.id) onDelete(appointment.id);
-                }}
-                className="flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg border border-red-200 dark:border-red-500/20 transition-colors cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-                Xóa Hẹn
-              </button>
-            ) : (
-              <div />
-            )}
+          {/* Inline Quick Cancel Confirmation Panel */}
+          {showCancelPanel && isEditing && !isGeneralFieldLocked && (
+            <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/50 space-y-2.5">
+              <div className="text-xs font-bold text-red-800 dark:text-red-200 flex items-center gap-1.5">
+                <Ban className="w-4 h-4" />
+                Xác nhận hủy lịch hẹn xe {licensePlate} (vẫn lưu lịch sử)
+              </div>
+              <input
+                type="text"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="Lý do hủy hẹn (không bắt buộc)..."
+                className={inputClass}
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {CANCEL_REASON_PRESETS.map((reason) => (
+                  <button
+                    key={reason}
+                    type="button"
+                    onClick={() => setCancelReason(reason)}
+                    className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-red-200 dark:border-red-800/50 text-[11px] text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 cursor-pointer"
+                  >
+                    {reason}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowCancelPanel(false)}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  Quay lại
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={handleConfirmCancel}
+                  className="px-4 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
+                >
+                  {isSaving ? 'Đang hủy...' : 'Xác Nhận Hủy Hẹn'}
+                </button>
+              </div>
+            </div>
+          )}
 
-            <div className="flex items-center gap-2.5">
+          {/* Form Actions */}
+          <div className="flex items-center justify-between pt-4 border-t border-slate-200 dark:border-slate-800 gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              {isEditing && !isGeneralFieldLocked && existingStatus !== 'Đã Hủy' && !showCancelPanel && (
+                <button
+                  type="button"
+                  onClick={() => setShowCancelPanel(true)}
+                  className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-500/15 rounded-lg border border-red-200 dark:border-red-500/30 transition-colors cursor-pointer"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Hủy Lịch Hẹn
+                </button>
+              )}
+
+              {isEditing && canDelete && !isReadOnly && onDelete && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (appointment?.id) onDelete(appointment.id);
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Xóa Hẳn
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2.5 ml-auto">
               <button
                 type="button"
                 onClick={onClose}
@@ -720,9 +1192,10 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
               {!isReadOnly && (
                 <button
                   type="submit"
-                  className="px-6 py-2.5 text-sm font-bold text-white bg-blue-600 hover:bg-blue-700 active:bg-blue-800 rounded-lg shadow-xs transition-all cursor-pointer"
+                  disabled={isSaving || hasBlockingConflict}
+                  className="px-6 py-2.5 text-sm font-bold text-white bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-xs transition-all cursor-pointer"
                 >
-                  {isEditing ? 'Cập Nhật' : 'Lưu Đặt Hẹn'}
+                  {isSaving ? 'Đang lưu...' : isEditing ? 'Lưu Thay Đổi' : 'Lưu Đặt Hẹn'}
                 </button>
               )}
             </div>

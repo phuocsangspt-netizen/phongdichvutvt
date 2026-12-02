@@ -542,6 +542,7 @@ export async function importAllFromGoogleSheets(
           canDeleteReception: false,
           canAccessCoVan: false,
           canUpdateVehicleStatus: false,
+          canAccessReports: false,
           canAccessSettings: false,
           canSyncSheets: false,
         },

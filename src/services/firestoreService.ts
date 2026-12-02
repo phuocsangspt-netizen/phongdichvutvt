@@ -11,6 +11,7 @@ import {
   orderBy,
   limit,
   writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { db, auth, emailToStaffId, BOOTSTRAPPED_ADMIN_EMAIL } from './firebaseAuth';
@@ -28,6 +29,14 @@ import {
   UserRole,
 } from '../types/appointment';
 import { DEFAULT_ROLE_PERMISSIONS } from '../data/mockData';
+import {
+  doesDurationOverflowShift,
+  formatDateVN,
+  getLocalDateString,
+  intervalsOverlap,
+  minutesToTime,
+  timeToMinutes,
+} from '../utils/timeSlots';
 
 export enum OperationType {
   CREATE = 'create',
@@ -112,6 +121,7 @@ function normalizePermissions(p?: Partial<UserPermissions>, role: UserRole = 'le
     canDeleteReception: Boolean(p?.canDeleteReception ?? base.canDeleteReception),
     canAccessCoVan: Boolean(p?.canAccessCoVan ?? base.canAccessCoVan),
     canUpdateVehicleStatus: Boolean(p?.canUpdateVehicleStatus ?? base.canUpdateVehicleStatus),
+    canAccessReports: Boolean(p?.canAccessReports ?? base.canAccessReports),
     canAccessSettings: Boolean(p?.canAccessSettings ?? base.canAccessSettings),
     canSyncSheets: Boolean(p?.canSyncSheets ?? base.canSyncSheets),
   };
@@ -468,6 +478,28 @@ export function subscribeAppointments(
   );
 }
 
+export class AppointmentConflictError extends Error {
+  code: 'BAY_TIME_CONFLICT' | 'SHIFT_OVERFLOW' | 'DUPLICATE_ACTIVE_PLATE' | 'STATUS_LOCKED';
+  conflictingAppointment?: Appointment;
+
+  constructor(
+    code: 'BAY_TIME_CONFLICT' | 'SHIFT_OVERFLOW' | 'DUPLICATE_ACTIVE_PLATE' | 'STATUS_LOCKED',
+    message: string,
+    conflictingAppointment?: Appointment
+  ) {
+    super(message);
+    this.name = 'AppointmentConflictError';
+    this.code = code;
+    this.conflictingAppointment = conflictingAppointment;
+  }
+}
+
+export function isActiveAppointmentRecord(apt: Appointment, todayStr: string): boolean {
+  if (apt.status === 'Hoàn Thành' || apt.status === 'Đã Hủy') return false;
+  if (apt.status === 'Chờ Tiếp Nhận' || apt.status === 'Đang Làm') return true;
+  return apt.appointmentDate >= todayStr;
+}
+
 export async function saveAppointmentToFirestore(
   apt: Appointment,
   isNew: boolean,
@@ -476,13 +508,80 @@ export async function saveAppointmentToFirestore(
   const safeId = sanitizeId(apt.id || `apt_${Date.now()}`, 'apt');
   const path = `appointments/${safeId}`;
   const nowIso = new Date().toISOString();
+  const todayStr = getLocalDateString(new Date());
   const safeTypes = (apt.serviceTypes && apt.serviceTypes.length > 0 ? apt.serviceTypes : ['Bảo Dưỡng'])
     .slice(0, 10)
     .map((t) => clampStr(t, 80));
 
+  const safeDate = clampStr(apt.appointmentDate, 10);
+  const safeTime = clampStr(apt.appointmentTime, 5);
+  const safeDuration = Math.min(480, Math.max(15, Number(apt.durationMinutes) || 30));
+  const safeBayId = clampStr(apt.bayId || 'bay_bd_1', 64);
+  const safePlate = clampStr(apt.licensePlate.toUpperCase(), 30);
+  const normalizedPlate = normalizePlateKey(safePlate);
+
+  // Layer 3: Live Firestore anti-overlap & Option 1 strict duplicate-plate guard
+  // Skip conflict checks only when transitioning an appointment to 'Đã Hủy' or when advisor updates status/content only
+  const isAdvisorStatusOnly =
+    !isNew && actor.role !== 'quan_ly' && !actor.permissions.canEditAppointments;
+
+  if (apt.status !== 'Đã Hủy' && !isAdvisorStatusOnly) {
+    if (doesDurationOverflowShift(safeTime, safeDuration)) {
+      throw new AppointmentConflictError(
+        'SHIFT_OVERFLOW',
+        `Thời lượng ${safeDuration} phút bắt đầu lúc ${safeTime} bị tràn qua giờ kết thúc ca làm việc (11:30 sáng / 16:30 chiều).`
+      );
+    }
+
+    const newStart = timeToMinutes(safeTime);
+    const newEnd = newStart + safeDuration;
+
+    const liveSnap = await getDocs(collection(db, 'appointments'));
+    const allLiveApts = liveSnap.docs.map((d) => d.data() as Appointment);
+
+    // 1. Bay + Time overlap check (exclude self and cancelled appointments)
+    const bayConflict = allLiveApts.find((other) => {
+      if (other.id === safeId) return false;
+      if (other.status === 'Đã Hủy') return false;
+      if (other.appointmentDate !== safeDate || other.bayId !== safeBayId) return false;
+      const otherStart = timeToMinutes(other.appointmentTime);
+      if (otherStart < 0) return false;
+      const otherEnd = otherStart + (other.durationMinutes || 30);
+      return intervalsOverlap(newStart, newEnd, otherStart, otherEnd);
+    });
+
+    if (bayConflict) {
+      const cEnd = minutesToTime(
+        timeToMinutes(bayConflict.appointmentTime) + (bayConflict.durationMinutes || 30)
+      );
+      throw new AppointmentConflictError(
+        'BAY_TIME_CONFLICT',
+        `Ô khoang ${bayConflict.bayName || safeBayId} (${bayConflict.appointmentTime} – ${cEnd} ngày ${formatDateVN(safeDate)}) đã được đặt cho xe ${bayConflict.licensePlate}. Vui lòng chọn khoang hoặc khung giờ khác.`,
+        bayConflict
+      );
+    }
+
+    // 2. Option 1: Strict single active appointment per license plate across entire schedule
+    if (normalizedPlate.length >= 3) {
+      const plateConflict = allLiveApts.find((other) => {
+        if (other.id === safeId) return false;
+        if (!isActiveAppointmentRecord(other, todayStr)) return false;
+        return normalizePlateKey(other.licensePlate) === normalizedPlate;
+      });
+
+      if (plateConflict) {
+        throw new AppointmentConflictError(
+          'DUPLICATE_ACTIVE_PLATE',
+          `Xe ${plateConflict.licensePlate} đã có lịch hẹn ${plateConflict.status} vào ${plateConflict.appointmentTime} ngày ${formatDateVN(plateConflict.appointmentDate)} (Khoang ${plateConflict.bayName || plateConflict.bayId}). Theo quy tắc, vui lòng mở và dời lịch cũ thay vì tạo lịch trùng.`,
+          plateConflict
+        );
+      }
+    }
+  }
+
   const payload = cleanObject({
     id: safeId,
-    licensePlate: clampStr(apt.licensePlate.toUpperCase(), 30),
+    licensePlate: safePlate,
     advisorName: clampStr(apt.advisorName, 120),
     advisorAvatar: clampStr(apt.advisorAvatar, 500),
     serviceTypes: safeTypes,
@@ -492,12 +591,18 @@ export async function saveAppointmentToFirestore(
     status: apt.status,
     priority: apt.priority,
     location: clampStr(apt.location || 'Vũng Tàu', 100),
-    appointmentDate: clampStr(apt.appointmentDate, 10),
-    appointmentTime: clampStr(apt.appointmentTime, 5),
-    durationMinutes: Math.min(480, Math.max(15, Number(apt.durationMinutes) || 30)),
-    bayId: clampStr(apt.bayId || 'bay_bd_1', 64),
+    appointmentDate: safeDate,
+    appointmentTime: safeTime,
+    durationMinutes: safeDuration,
+    bayId: safeBayId,
     bayName: clampStr(apt.bayName || 'EM 01', 64),
     content: clampStr(apt.content || 'BD NHỎ', 1000),
+    cancelReason:
+      apt.status === 'Đã Hủy'
+        ? clampStr(apt.cancelReason || '', 300)
+        : apt.cancelReason !== undefined
+        ? ''
+        : undefined,
     cardColor: apt.cardColor || 'purple',
     createdByUid: isNew ? auth.currentUser?.uid || actor.uid : apt.createdByUid,
     createdByEmail: isNew ? actor.email : apt.createdByEmail,
@@ -512,29 +617,32 @@ export async function saveAppointmentToFirestore(
     if (isNew) {
       await setDoc(doc(db, 'appointments', safeId), payload);
     } else if (actor.role === 'quan_ly' || actor.permissions.canEditAppointments) {
-      // Strictly mutable fields so immutable createdAt / createdByUid are never touched
-      await updateDoc(doc(db, 'appointments', safeId), cleanObject({
-        licensePlate: payload.licensePlate,
-        advisorName: payload.advisorName,
-        advisorAvatar: payload.advisorAvatar,
-        serviceTypes: payload.serviceTypes,
-        customerName: payload.customerName,
-        phoneNumber: payload.phoneNumber,
-        bookingStaff: payload.bookingStaff,
-        status: payload.status,
-        priority: payload.priority,
-        location: payload.location,
-        appointmentDate: payload.appointmentDate,
-        appointmentTime: payload.appointmentTime,
-        durationMinutes: payload.durationMinutes,
-        bayId: payload.bayId,
-        bayName: payload.bayName,
-        content: payload.content,
-        cardColor: payload.cardColor,
-        updatedByEmail: payload.updatedByEmail,
-        updatedByName: payload.updatedByName,
-        updatedAt: payload.updatedAt,
-      }));
+      await updateDoc(
+        doc(db, 'appointments', safeId),
+        cleanObject({
+          licensePlate: payload.licensePlate,
+          advisorName: payload.advisorName,
+          advisorAvatar: payload.advisorAvatar,
+          serviceTypes: payload.serviceTypes,
+          customerName: payload.customerName,
+          phoneNumber: payload.phoneNumber,
+          bookingStaff: payload.bookingStaff,
+          status: payload.status,
+          priority: payload.priority,
+          location: payload.location,
+          appointmentDate: payload.appointmentDate,
+          appointmentTime: payload.appointmentTime,
+          durationMinutes: payload.durationMinutes,
+          bayId: payload.bayId,
+          bayName: payload.bayName,
+          content: payload.content,
+          cancelReason: payload.cancelReason,
+          cardColor: payload.cardColor,
+          updatedByEmail: payload.updatedByEmail,
+          updatedByName: payload.updatedByName,
+          updatedAt: payload.updatedAt,
+        })
+      );
     } else {
       // Advisor scoped update: strictly allowed fields matching firestore.rules Tier 3
       await updateDoc(doc(db, 'appointments', safeId), {
@@ -547,14 +655,31 @@ export async function saveAppointmentToFirestore(
       });
     }
 
+    const actionType = isNew
+      ? 'CREATE_APPOINTMENT'
+      : payload.status === 'Đã Hủy'
+      ? 'CANCEL_APPOINTMENT'
+      : 'UPDATE_APPOINTMENT';
+    const cancelSuffix =
+      payload.status === 'Đã Hủy' && payload.cancelReason ? ` · Lý do: ${payload.cancelReason}` : '';
+
     await writeAuditLog({
-      action: isNew ? 'CREATE_APPOINTMENT' : 'UPDATE_APPOINTMENT',
+      action: actionType,
       targetType: 'appointment',
       targetId: safeId,
-      summary: `${isNew ? 'Đặt hẹn mới' : 'Cập nhật lịch hẹn'} xe ${payload.licensePlate} (${payload.appointmentDate} ${payload.appointmentTime} — ${payload.status})`,
+      summary: `${
+        isNew
+          ? 'Đặt hẹn mới'
+          : payload.status === 'Đã Hủy'
+          ? 'Hủy lịch hẹn'
+          : 'Cập nhật lịch hẹn'
+      } xe ${payload.licensePlate} (${payload.appointmentDate} ${payload.appointmentTime} — ${payload.status}${cancelSuffix})`,
       actor,
     });
   } catch (error) {
+    if (error instanceof AppointmentConflictError) {
+      throw error;
+    }
     handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
   }
 }
@@ -640,6 +765,26 @@ export function subscribeReceptionEntries(
   );
 }
 
+export function normalizePlateKey(plate: string): string {
+  return (plate || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+export function isTerminalReceptionStatus(status?: string): boolean {
+  return status === 'Đã Giao Xe' || status === 'Hoàn Thành';
+}
+
+export class ReceptionConflictError extends Error {
+  code: 'DUPLICATE_ACTIVE_PLATE' | 'ALREADY_TRANSFERRED' | 'INVALID_STATUS';
+  constructor(
+    code: 'DUPLICATE_ACTIVE_PLATE' | 'ALREADY_TRANSFERRED' | 'INVALID_STATUS',
+    message: string
+  ) {
+    super(message);
+    this.name = 'ReceptionConflictError';
+    this.code = code;
+  }
+}
+
 export async function saveReceptionToFirestore(
   entry: ReceptionEntry,
   isNew: boolean,
@@ -651,6 +796,28 @@ export async function saveReceptionToFirestore(
   const safeTypes = (entry.serviceTypes && entry.serviceTypes.length > 0 ? entry.serviceTypes : ['Bảo Dưỡng'])
     .slice(0, 10)
     .map((t) => clampStr(t, 80));
+  const normalizedTargetPlate = normalizePlateKey(entry.licensePlate);
+
+  if (normalizedTargetPlate.length >= 3) {
+    const activeSnap = await getDocs(
+      query(collection(db, 'receptionEntries'), orderBy('createdAt', 'desc'), limit(250))
+    );
+    const conflictingDoc = activeSnap.docs.find((d) => {
+      if (!isNew && d.id === safeId) return false;
+      const data = d.data() as ReceptionEntry;
+      if (isTerminalReceptionStatus(data.status)) return false;
+      return normalizePlateKey(data.licensePlate) === normalizedTargetPlate;
+    });
+
+    if (conflictingDoc) {
+      const existingData = conflictingDoc.data() as ReceptionEntry;
+      const advisorText = existingData.advisorName ? ` · CV: ${existingData.advisorName}` : '';
+      throw new ReceptionConflictError(
+        'DUPLICATE_ACTIVE_PLATE',
+        `Xe ${existingData.licensePlate} đang có mặt trong xưởng (${existingData.status}${advisorText}). Không thể tạo phiếu trùng.`
+      );
+    }
+  }
 
   const payload = cleanObject({
     id: safeId,
@@ -761,44 +928,140 @@ export async function saveReceptionToFirestore(
   }
 }
 
-export async function advisorStartReceivingVehicle(
+export async function transferReceptionToAdvisorAtomic(
   entry: ReceptionEntry,
   targetAdvisorName: string,
+  actor: UserAccount
+): Promise<ReceptionEntry> {
+  const safeId = sanitizeId(entry.id, 'rec');
+  const path = `receptionEntries/${safeId}`;
+  const nowIso = new Date().toISOString();
+  const safeAdvisorName = clampStr(targetAdvisorName, 120);
+  if (!safeAdvisorName) {
+    throw new ReceptionConflictError('INVALID_STATUS', 'Vui lòng chọn Cố Vấn trước khi chuyển xe.');
+  }
+
+  let updatedResult: ReceptionEntry | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, 'receptionEntries', safeId);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new ReceptionConflictError(
+          'INVALID_STATUS',
+          `Phiếu xe ${entry.licensePlate} không còn tồn tại trong hệ thống.`
+        );
+      }
+
+      const current = snap.data() as ReceptionEntry;
+      if (current.status !== 'Chờ Tiếp Nhận') {
+        throw new ReceptionConflictError(
+          'ALREADY_TRANSFERRED',
+          `Xe ${current.licensePlate} đã chuyển sang ${current.advisorName || 'Cố vấn khác'} (${current.status}).`
+        );
+      }
+
+      const patch = {
+        advisorName: safeAdvisorName,
+        status: 'Đang Tiếp Nhận' as const,
+        assignedAt: nowIso,
+        assignedByName: clampStr(actor.fullName, 120),
+        updatedByEmail: clampStr(actor.email, 160),
+        updatedByName: clampStr(actor.fullName, 120),
+        updatedAt: nowIso,
+      };
+
+      tx.update(ref, patch);
+      updatedResult = { ...current, ...patch };
+    });
+
+    await writeAuditLog({
+      action: 'TRANSFER_TO_ADVISOR',
+      targetType: 'reception',
+      targetId: safeId,
+      summary: `Lễ tân ${actor.fullName} chuyển xe ${entry.licensePlate} sang Cố Vấn ${safeAdvisorName}`,
+      actor,
+    });
+
+    return updatedResult || {
+      ...entry,
+      advisorName: safeAdvisorName,
+      status: 'Đang Tiếp Nhận',
+      assignedAt: nowIso,
+      assignedByName: actor.fullName,
+    };
+  } catch (error) {
+    if (error instanceof ReceptionConflictError) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw error;
+  }
+}
+
+export async function recallReceptionToWaitingAtomic(
+  entry: ReceptionEntry,
   actor: UserAccount
 ): Promise<void> {
   const safeId = sanitizeId(entry.id, 'rec');
   const path = `receptionEntries/${safeId}`;
   const nowIso = new Date().toISOString();
-  const safeAdvisorName = clampStr(targetAdvisorName || actor.fullName, 120);
-  const isClaimingUnassigned = !entry.advisorName || entry.advisorName.trim() === '';
-
-  const updateFields: Record<string, any> = {
-    status: 'Đang Tiếp Nhận',
-    assignedAt: nowIso,
-    assignedByName: clampStr(actor.fullName, 120),
-    updatedByEmail: clampStr(actor.email, 160),
-    updatedByName: clampStr(actor.fullName, 120),
-    updatedAt: nowIso,
-  };
-
-  if (isClaimingUnassigned || entry.advisorName !== safeAdvisorName) {
-    updateFields.advisorName = safeAdvisorName;
-  }
 
   try {
-    await updateDoc(doc(db, 'receptionEntries', safeId), updateFields);
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, 'receptionEntries', safeId);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new ReceptionConflictError(
+          'INVALID_STATUS',
+          `Phiếu xe ${entry.licensePlate} không còn tồn tại.`
+        );
+      }
+
+      const current = snap.data() as ReceptionEntry;
+      if (
+        current.status !== 'Đang Tiếp Nhận' &&
+        current.status !== 'Cố Vấn Đang Tiếp Nhận'
+      ) {
+        throw new ReceptionConflictError(
+          'INVALID_STATUS',
+          `Không thể thu hồi: xe ${current.licensePlate} đã chuyển sang trạng thái "${current.status}".`
+        );
+      }
+
+      tx.update(ref, {
+        advisorName: '',
+        status: 'Chờ Tiếp Nhận',
+        assignedAt: '',
+        assignedByName: '',
+        updatedByEmail: clampStr(actor.email, 160),
+        updatedByName: clampStr(actor.fullName, 120),
+        updatedAt: nowIso,
+      });
+    });
+
     await writeAuditLog({
-      action: 'ADVISOR_START_RECEIVING',
+      action: 'RECALL_FROM_ADVISOR',
       targetType: 'reception',
       targetId: safeId,
-      summary: `Cố vấn ${safeAdvisorName} bắt đầu tiếp nhận xe ${entry.licensePlate}${
-        isClaimingUnassigned ? ' (từ hàng chờ None)' : ' (từ danh sách chỉ định)'
-      }`,
+      summary: `${actor.fullName} thu hồi xe ${entry.licensePlate} về hàng chờ Lễ Tân`,
       actor,
     });
   } catch (error) {
+    if (error instanceof ReceptionConflictError) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function advisorStartReceivingVehicle(
+  entry: ReceptionEntry,
+  targetAdvisorName: string,
+  actor: UserAccount
+): Promise<void> {
+  await transferReceptionToAdvisorAtomic(entry, targetAdvisorName || actor.fullName, actor);
 }
 
 export async function returnVehicleToWaitingQueue(
@@ -810,23 +1073,48 @@ export async function returnVehicleToWaitingQueue(
   const nowIso = new Date().toISOString();
 
   try {
-    await updateDoc(doc(db, 'receptionEntries', safeId), {
-      advisorName: '',
-      status: 'Chờ Tiếp Nhận',
-      assignedAt: '',
-      assignedByName: '',
-      updatedByEmail: clampStr(actor.email, 160),
-      updatedByName: clampStr(actor.fullName, 120),
-      updatedAt: nowIso,
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, 'receptionEntries', safeId);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new ReceptionConflictError(
+          'INVALID_STATUS',
+          `Phiếu xe ${entry.licensePlate} không còn tồn tại.`
+        );
+      }
+      const current = snap.data() as ReceptionEntry;
+      if (
+        current.status !== 'Đang Tiếp Nhận' &&
+        current.status !== 'Cố Vấn Đang Tiếp Nhận'
+      ) {
+        throw new ReceptionConflictError(
+          'INVALID_STATUS',
+          `Xe ${current.licensePlate} đang ở trạng thái "${current.status}", không thể trả về hàng chờ.`
+        );
+      }
+
+      tx.update(ref, {
+        advisorName: '',
+        status: 'Chờ Tiếp Nhận',
+        assignedAt: '',
+        assignedByName: '',
+        updatedByEmail: clampStr(actor.email, 160),
+        updatedByName: clampStr(actor.fullName, 120),
+        updatedAt: nowIso,
+      });
     });
+
     await writeAuditLog({
       action: 'RETURN_TO_WAITING_QUEUE',
       targetType: 'reception',
       targetId: safeId,
-      summary: `${actor.fullName} trả xe ${entry.licensePlate} về hàng chờ Lễ Tân (None)`,
+      summary: `${actor.fullName} trả xe ${entry.licensePlate} về hàng chờ Lễ Tân`,
       actor,
     });
   } catch (error) {
+    if (error instanceof ReceptionConflictError) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

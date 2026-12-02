@@ -21,7 +21,13 @@ import {
   ChevronDown,
   Check,
   X,
+  Pencil,
+  Save,
 } from 'lucide-react';
+import {
+  normalizePlateKey,
+  isTerminalReceptionStatus,
+} from '../services/firestoreService';
 
 const RECEPTION_SERVICE_TYPES = [
   'Bảo Dưỡng',
@@ -78,6 +84,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   currentUser,
   now,
   onAddReceptionEntry,
+  onUpdateReceptionEntry,
   onTransferToAdvisor,
   onRecallFromAdvisor,
   onDeleteReceptionEntry,
@@ -109,7 +116,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   const [cardSlotCode, setCardSlotCode] = useState('0');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formSuccessMessage, setFormSuccessMessage] = useState<string | null>(null);
-  const [allowDuplicateOverride, setAllowDuplicateOverride] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<ReceptionEntry | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -141,7 +148,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   const [transferringId, setTransferringId] = useState<string | null>(null);
 
   const [tableSearch, setTableSearch] = useState('');
-  const [filterType, setFilterType] = useState<'all' | 'has_apt' | 'walk_in'>('all');
+  const [filterType, setFilterType] = useState<'all' | 'has_apt' | 'walk_in' | 'transferred'>('all');
 
   const advisorActiveLoad = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -166,17 +173,30 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   }, [advisorRequests, activeRequestAdvisorId]);
 
   const duplicateActiveEntry = useMemo(() => {
-    const normalized = inputPlate.replace(/[\s.-]/g, '').toLowerCase();
-    if (normalized.length < 4) return null;
+    const normalized = normalizePlateKey(inputPlate);
+    if (normalized.length < 3) return null;
     return (
       receptionEntries.find(
         (e) =>
-          e.status !== 'Đã Giao Xe' &&
-          e.status !== 'Hoàn Thành' &&
-          e.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === normalized
+          (!editingEntry || e.id !== editingEntry.id) &&
+          !isTerminalReceptionStatus(e.status) &&
+          normalizePlateKey(e.licensePlate) === normalized
       ) || null
     );
-  }, [inputPlate, receptionEntries]);
+  }, [inputPlate, receptionEntries, editingEntry]);
+
+  const duplicateActiveTicket = useMemo(() => {
+    const ticket = cardTicketNumber.trim().toLowerCase();
+    if (!ticket) return null;
+    return (
+      receptionEntries.find(
+        (e) =>
+          (!editingEntry || e.id !== editingEntry.id) &&
+          !isTerminalReceptionStatus(e.status) &&
+          (e.cardTicketNumber || '').trim().toLowerCase() === ticket
+      ) || null
+    );
+  }, [cardTicketNumber, receptionEntries, editingEntry]);
 
   const todayAppointments = useMemo(
     () =>
@@ -227,6 +247,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   }, [inputPlate, pendingAppointments, appointments, currentDate]);
 
   const handleResetForm = (keepFocus = true) => {
+    setEditingEntry(null);
     setInputPlate('');
     setMatchedAppointment(null);
     setHasSearched(false);
@@ -236,20 +257,40 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     setSelectedServices(['Bảo Dưỡng']);
     setIsServiceMenuOpen(false);
     setIsPlateSuggestionsOpen(false);
-    setAllowDuplicateOverride(false);
     setCardTicketNumber('');
     if (keepFocus) {
       setTimeout(() => plateInputRef.current?.focus(), 0);
     }
   };
 
+  const handleStartEditEntry = (entry: ReceptionEntry) => {
+    setEditingEntry(entry);
+    setInputPlate(entry.licensePlate);
+    setMatchedAppointment(
+      entry.appointmentId
+        ? appointments.find((a) => a.id === entry.appointmentId) || null
+        : null
+    );
+    setHasSearched(true);
+    setCustomerName(entry.customerName === 'KHÁCH HÀNG' ? '' : entry.customerName);
+    setPhoneNumber(entry.phoneNumber || '');
+    setSelectedAdvisor(entry.advisorName || entry.suggestedAdvisorName || '');
+    setSelectedServices(
+      entry.serviceTypes && entry.serviceTypes.length > 0 ? entry.serviceTypes : ['Bảo Dưỡng']
+    );
+    setCardTicketNumber(entry.cardTicketNumber || '');
+    setIsServiceMenuOpen(false);
+    setIsPlateSuggestionsOpen(false);
+    setFormSuccessMessage(null);
+    setTimeout(() => plateInputRef.current?.focus(), 0);
+  };
+
   const handlePlateChange = (val: string) => {
     const formatted = val.toUpperCase();
     setInputPlate(formatted);
     setFormSuccessMessage(null);
-    setAllowDuplicateOverride(false);
     setHighlightedSuggestionIdx(0);
-    setIsPlateSuggestionsOpen(true);
+    setIsPlateSuggestionsOpen(!editingEntry);
 
     if (formatted.trim().length >= 3) {
       const normalized = formatted.replace(/[\s.-]/g, '').toLowerCase();
@@ -313,79 +354,100 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     }
   };
 
-  const handleCheckInSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitReception = async (mode: 'queue' | 'transfer') => {
     if (!canCheckIn || !inputPlate.trim() || isSubmitting) return;
-    if (duplicateActiveEntry && !allowDuplicateOverride) return;
+    if (duplicateActiveEntry) return;
 
-    const formattedPlate = inputPlate.trim().toUpperCase();
-
-    let appointmentTimeStr: string | undefined = undefined;
-    if (matchedAppointment) {
-      const [, m, d] = (matchedAppointment.appointmentDate || currentDate).split('-');
-      appointmentTimeStr = `${d}/${m} ${matchedAppointment.appointmentTime}`;
-    }
-
-    const nowDate = new Date();
-    const nowIso = nowDate.toISOString();
-    const checkInTimeStr = nowDate.toLocaleTimeString('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
+    const formattedPlate = inputPlate.trim().replace(/\s+/g, ' ').toUpperCase();
     const chosenAdvisor = selectedAdvisor.trim();
     const ticketNum = cardTicketNumber.trim();
-
-    const newEntry: ReceptionEntry = {
-      id: `rec-${Date.now()}`,
-      licensePlate: formattedPlate,
-      hasAppointment: Boolean(matchedAppointment),
-      appointmentId: matchedAppointment?.id,
-      appointmentTime: appointmentTimeStr,
-      appointmentContent: matchedAppointment?.content || undefined,
-      suggestedAdvisorName: matchedAppointment?.advisorName || undefined,
-      advisorName: chosenAdvisor,
-      cardTicketNumber: ticketNum,
-      cardSlotCode: cardSlotCode.trim() || '0',
-      serviceTypes: selectedServices,
-      customerName: customerName.trim() || 'KHÁCH HÀNG',
-      phoneNumber: phoneNumber.trim(),
-      checkInTime: checkInTimeStr,
-      checkInDate: currentDate,
-      status: 'Chờ Tiếp Nhận',
-      badgeType: inferBadgeType(Boolean(matchedAppointment), selectedServices),
-      priority: matchedAppointment?.priority || '',
-      location: matchedAppointment?.location || 'Vũng Tàu',
-      notes: '',
-      createdAt: nowIso,
-    };
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
 
     setIsSubmitting(true);
     try {
+      if (editingEntry) {
+        const updatedEntry: ReceptionEntry = {
+          ...editingEntry,
+          licensePlate: formattedPlate,
+          serviceTypes: selectedServices,
+          cardTicketNumber: ticketNum,
+          customerName: customerName.trim() || 'KHÁCH HÀNG',
+          phoneNumber: phoneNumber.trim(),
+          suggestedAdvisorName: chosenAdvisor || editingEntry.suggestedAdvisorName || undefined,
+          badgeType: inferBadgeType(editingEntry.hasAppointment, selectedServices),
+        };
+        await onUpdateReceptionEntry(updatedEntry);
+        setFormSuccessMessage(`Đã cập nhật phiếu xe ${formattedPlate}`);
+        handleResetForm(true);
+        return;
+      }
+
+      let appointmentTimeStr: string | undefined = undefined;
+      if (matchedAppointment) {
+        const [, m, d] = (matchedAppointment.appointmentDate || currentDate).split('-');
+        appointmentTimeStr = `${d}/${m} ${matchedAppointment.appointmentTime}`;
+      }
+
+      const checkInTimeStr = nowDate.toLocaleTimeString('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const isDirectTransfer = mode === 'transfer' && Boolean(chosenAdvisor);
+
+      const newEntry: ReceptionEntry = {
+        id: `rec-${Date.now()}`,
+        licensePlate: formattedPlate,
+        hasAppointment: Boolean(matchedAppointment),
+        appointmentId: matchedAppointment?.id,
+        appointmentTime: appointmentTimeStr,
+        appointmentContent: matchedAppointment?.content || undefined,
+        suggestedAdvisorName: chosenAdvisor || matchedAppointment?.advisorName || undefined,
+        advisorName: isDirectTransfer ? chosenAdvisor : '',
+        cardTicketNumber: ticketNum,
+        cardSlotCode: cardSlotCode.trim() || '0',
+        serviceTypes: selectedServices,
+        customerName: customerName.trim() || 'KHÁCH HÀNG',
+        phoneNumber: phoneNumber.trim(),
+        checkInTime: checkInTimeStr,
+        checkInDate: currentDate,
+        status: isDirectTransfer ? 'Đang Tiếp Nhận' : 'Chờ Tiếp Nhận',
+        badgeType: inferBadgeType(Boolean(matchedAppointment), selectedServices),
+        priority: matchedAppointment?.priority || '',
+        location: matchedAppointment?.location || 'Vũng Tàu',
+        assignedAt: isDirectTransfer ? nowIso : undefined,
+        assignedByName: isDirectTransfer ? currentUser?.fullName || 'Lễ Tân' : undefined,
+        notes: '',
+        createdAt: nowIso,
+      };
+
       await onAddReceptionEntry(newEntry);
 
       const ticketLabel = ticketNum ? ` (Thẻ #${ticketNum})` : '';
       setFormSuccessMessage(
-        chosenAdvisor
-          ? `Đã nhận ${formattedPlate}${ticketLabel} · CV: ${chosenAdvisor}`
+        isDirectTransfer
+          ? `Đã chuyển thẳng ${formattedPlate}${ticketLabel} → CV ${chosenAdvisor}`
           : `Đã nhận ${formattedPlate}${ticketLabel} vào hàng chờ`
       );
 
-      setInputPlate('');
-      setMatchedAppointment(null);
-      setHasSearched(false);
-      setCustomerName('');
-      setPhoneNumber('');
-      setSelectedAdvisor('');
-      setSelectedServices(['Bảo Dưỡng']);
-      setIsServiceMenuOpen(false);
-      setIsPlateSuggestionsOpen(false);
-      setAllowDuplicateOverride(false);
-      setCardTicketNumber('');
       setCardSlotCode('0');
-      setTimeout(() => plateInputRef.current?.focus(), 0);
+      handleResetForm(true);
+    } catch {
+      // Conflict or error toast already handled by App.tsx; keep form intact for user to fix
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleCheckInSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editingEntry) {
+      await submitReception('queue');
+    } else if (selectedAdvisor.trim()) {
+      await submitReception('transfer');
+    } else {
+      await submitReception('queue');
     }
   };
 
@@ -398,7 +460,6 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     setSelectedServices(apt.serviceTypes.length > 0 ? apt.serviceTypes : ['Bảo Dưỡng']);
     setIsServiceMenuOpen(false);
     setIsPlateSuggestionsOpen(false);
-    setAllowDuplicateOverride(false);
     setHasSearched(true);
   };
 
@@ -451,17 +512,34 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     }
   };
 
-  const waitingEntries = receptionEntries.filter((e) => e.status === 'Chờ Tiếp Nhận');
+  const waitingEntries = useMemo(
+    () => receptionEntries.filter((e) => e.status === 'Chờ Tiếp Nhận'),
+    [receptionEntries]
+  );
+
+  const transferredTodayEntries = useMemo(
+    () =>
+      receptionEntries.filter(
+        (e) =>
+          e.status !== 'Chờ Tiếp Nhận' &&
+          !isTerminalReceptionStatus(e.status) &&
+          (e.checkInDate === currentDate ||
+            (e.assignedAt ? e.assignedAt.slice(0, 10) === currentDate : false))
+      ),
+    [receptionEntries, currentDate]
+  );
 
   const filteredEntries = useMemo(() => {
-    const list = waitingEntries.filter((entry) => {
+    const source = filterType === 'transferred' ? transferredTodayEntries : waitingEntries;
+
+    const list = source.filter((entry) => {
       if (tableSearch.trim()) {
         const q = tableSearch.toLowerCase().trim();
         const matchPlate = entry.licensePlate.toLowerCase().includes(q);
         const matchName = entry.customerName.toLowerCase().includes(q);
         const matchAdvisor = (entry.advisorName || '').toLowerCase().includes(q);
         const matchSuggested = (entry.suggestedAdvisorName || '').toLowerCase().includes(q);
-        const matchTicket = entry.cardTicketNumber.includes(q);
+        const matchTicket = (entry.cardTicketNumber || '').toLowerCase().includes(q);
         const matchContent = (entry.appointmentContent || entry.notes || '')
           .toLowerCase()
           .includes(q);
@@ -482,10 +560,18 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
       return true;
     });
 
+    if (filterType === 'transferred') {
+      return [...list].sort((a, b) =>
+        (b.assignedAt || b.updatedAt || b.createdAt || '').localeCompare(
+          a.assignedAt || a.updatedAt || a.createdAt || ''
+        )
+      );
+    }
+
     return [...list].sort((a, b) =>
       (a.createdAt || a.checkInTime).localeCompare(b.createdAt || b.checkInTime)
     );
-  }, [waitingEntries, tableSearch, filterType]);
+  }, [waitingEntries, transferredTodayEntries, tableSearch, filterType]);
 
   const fieldClass =
     'w-full h-9 px-3 bg-slate-50 dark:bg-[#182337] border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-900 dark:text-white text-xs placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500';
@@ -578,23 +664,29 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs md:sticky md:top-4">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800 mb-3.5">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-600/20 border border-blue-200 dark:border-blue-500/30 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
-                <Car className="w-4 h-4" />
+              <div
+                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                  editingEntry
+                    ? 'bg-amber-50 dark:bg-amber-500/20 border-amber-200 dark:border-amber-500/40 text-amber-600 dark:text-amber-300'
+                    : 'bg-blue-50 dark:bg-blue-600/20 border-blue-200 dark:border-blue-500/30 text-blue-600 dark:text-blue-400'
+                }`}
+              >
+                {editingEntry ? <Pencil className="w-4 h-4" /> : <Car className="w-4 h-4" />}
               </div>
               <h2 className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                Nhập Thông Tin Xe Vào
+                {editingEntry ? `Sửa Xe ${editingEntry.licensePlate}` : 'Nhập Thông Tin Xe Vào'}
               </h2>
             </div>
 
-            {inputPlate && canCheckIn && (
+            {(inputPlate || editingEntry) && canCheckIn && (
               <button
                 type="button"
                 onClick={() => handleResetForm(true)}
-                title="Làm mới biểu mẫu (Esc)"
+                title={editingEntry ? 'Hủy chỉnh sửa' : 'Làm mới biểu mẫu (Esc)'}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
               >
-                <RotateCcw className="w-3 h-3" />
-                <span>Mới</span>
+                {editingEntry ? <X className="w-3 h-3" /> : <RotateCcw className="w-3 h-3" />}
+                <span>{editingEntry ? 'Hủy' : 'Mới'}</span>
               </button>
             )}
           </div>
@@ -752,29 +844,38 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                 </div>
               )}
 
-              {/* Duplicate Active Vehicle Guard */}
+              {/* Hard Duplicate Active Vehicle Lock (Model A: never allow overlapping plates) */}
               {duplicateActiveEntry && (
-                <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-500/50 rounded-lg space-y-1.5 text-xs">
+                <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-500/50 rounded-lg space-y-2 text-xs">
                   <div className="flex items-start gap-1.5 text-red-800 dark:text-red-200">
                     <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                    <span className="leading-snug">
-                      Xe <strong className="font-mono">{duplicateActiveEntry.licensePlate}</strong> đang trong xưởng (
-                      <strong>{duplicateActiveEntry.status}</strong>
-                      {duplicateActiveEntry.cardTicketNumber?.trim()
-                        ? ` · Thẻ #${duplicateActiveEntry.cardTicketNumber.trim()}`
-                        : ''}
-                      )
-                    </span>
+                    <div className="leading-snug space-y-0.5">
+                      <div>
+                        Xe <strong className="font-mono">{duplicateActiveEntry.licensePlate}</strong> đang có mặt trong xưởng (
+                        <strong>{duplicateActiveEntry.status}</strong>
+                        {duplicateActiveEntry.advisorName
+                          ? ` · CV: ${duplicateActiveEntry.advisorName}`
+                          : ''}
+                        {duplicateActiveEntry.cardTicketNumber?.trim()
+                          ? ` · Thẻ #${duplicateActiveEntry.cardTicketNumber.trim()}`
+                          : ''}
+                        )
+                      </div>
+                      <div className="text-[11px] text-red-700/90 dark:text-red-300/90">
+                        Không thể tạo phiếu trùng khi xe chưa giao.
+                      </div>
+                    </div>
                   </div>
-                  <label className="inline-flex items-center gap-2 px-2 py-1 rounded-md bg-white dark:bg-red-900/40 border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-100 font-semibold cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={allowDuplicateOverride}
-                      onChange={(e) => setAllowDuplicateOverride(e.target.checked)}
-                      className="rounded border-red-400 text-red-600 focus:ring-red-500"
-                    />
-                    <span>Vẫn tạo phiếu mới</span>
-                  </label>
+                  {duplicateActiveEntry.status === 'Chờ Tiếp Nhận' && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartEditEntry(duplicateActiveEntry)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-red-900/40 hover:bg-red-100 dark:hover:bg-red-900/70 border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-100 font-semibold text-[11px] transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>Mở sửa phiếu đang chờ này</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -863,10 +964,24 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     value={cardTicketNumber}
                     onChange={(e) => setCardTicketNumber(e.target.value)}
                     placeholder="Nhập số"
-                    className={`${fieldClass} font-bold font-mono text-center tabular-nums`}
+                    className={`${fieldClass} font-bold font-mono text-center tabular-nums ${
+                      duplicateActiveTicket
+                        ? 'border-amber-500 focus:border-amber-500 focus:ring-amber-500'
+                        : ''
+                    }`}
                   />
                 </div>
               </div>
+
+              {duplicateActiveTicket && (
+                <div className="px-2.5 py-1.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/40 rounded-lg text-[11px] text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    Thẻ <strong className="font-mono">#{cardTicketNumber.trim()}</strong> đang gắn cho xe{' '}
+                    <strong className="font-mono">{duplicateActiveTicket.licensePlate}</strong>
+                  </span>
+                </div>
+              )}
 
               {/* 4. Phân Bổ Cố Vấn */}
               <div>
@@ -936,20 +1051,49 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                 </div>
               </div>
 
-              {/* 6. Primary Submit Action */}
-              <div className="pt-1">
-                <button
-                  type="submit"
-                  disabled={
-                    isSubmitting ||
-                    !inputPlate.trim() ||
-                    (Boolean(duplicateActiveEntry) && !allowDuplicateOverride)
-                  }
-                  className="w-full h-10 px-4 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4 shrink-0" />
-                  <span>{isSubmitting ? 'Đang lưu...' : 'Nhận Xe Vào Hàng Chờ'}</span>
-                </button>
+              {/* 6. Model A Zero-Ambiguity Submit Actions */}
+              <div className="pt-1 space-y-2">
+                {editingEntry ? (
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
+                    className="w-full h-10 px-4 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Save className="w-4 h-4 shrink-0" />
+                    <span>{isSubmitting ? 'Đang lưu...' : 'Lưu Cập Nhật Phiếu Xe'}</span>
+                  </button>
+                ) : selectedAdvisor.trim() ? (
+                  <>
+                    <button
+                      type="submit"
+                      disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
+                      className="w-full h-10 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      <Send className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
+                        {isSubmitting ? 'Đang chuyển...' : `Chuyển Thẳng → ${selectedAdvisor.trim()}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
+                      onClick={() => submitReception('queue')}
+                      className="w-full h-9 px-3 bg-slate-100 hover:bg-slate-200 dark:bg-[#182337] dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-semibold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Chỉ Lưu Vào Hàng Chờ</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
+                    className="w-full h-10 px-4 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" />
+                    <span>{isSubmitting ? 'Đang lưu...' : 'Nhận Xe Vào Hàng Chờ'}</span>
+                  </button>
+                )}
               </div>
             </form>
           ) : (
@@ -965,7 +1109,9 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
           <div className="px-4 py-3 bg-slate-50/80 dark:bg-[#111928] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2.5">
             <div className="flex items-center gap-1.5 min-w-0">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                Danh Sách Đang Chờ Tiếp Nhận
+                {filterType === 'transferred'
+                  ? 'Xe Đã Chuyển Cố Vấn Hôm Nay'
+                  : 'Danh Sách Đang Chờ Tiếp Nhận'}
               </h3>
               <span className="text-xs font-mono font-bold text-blue-600 dark:text-blue-400 tabular-nums">
                 ({filteredEntries.length})
@@ -978,11 +1124,14 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                   { key: 'all', label: `Đang chờ (${waitingEntries.length})` },
                   { key: 'has_apt', label: 'Có hẹn' },
                   { key: 'walk_in', label: 'Vãng lai' },
+                  { key: 'transferred', label: `Đã chuyển (${transferredTodayEntries.length})` },
                 ].map((tab) => (
                   <button
                     key={tab.key}
                     type="button"
-                    onClick={() => setFilterType(tab.key as 'all' | 'has_apt' | 'walk_in')}
+                    onClick={() =>
+                      setFilterType(tab.key as 'all' | 'has_apt' | 'walk_in' | 'transferred')
+                    }
                     className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       filterType === tab.key
                         ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
@@ -1023,7 +1172,9 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                 {filteredEntries.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-16 text-center text-slate-500 dark:text-slate-400">
-                      Không có xe nào đang chờ tiếp nhận.
+                      {filterType === 'transferred'
+                        ? 'Chưa có xe nào được chuyển sang Cố Vấn hôm nay.'
+                        : 'Không có xe nào đang chờ tiếp nhận.'}
                     </td>
                   </tr>
                 ) : (
@@ -1032,10 +1183,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     const isReceiving =
                       entry.status === 'Đang Tiếp Nhận' ||
                       entry.status === 'Cố Vấn Đang Tiếp Nhận';
-                    const isDone =
-                      entry.status === 'Đã Tiếp Nhận' ||
-                      entry.status === 'Đã Vào Khoang' ||
-                      entry.status === 'Hoàn Thành';
+                    const isInProgress = !isWaiting && !isReceiving;
                     const waitMins = getElapsedMinutes(entry.createdAt, now);
                     const receivingMins = getElapsedMinutes(
                       entry.assignedAt || entry.createdAt,
@@ -1050,10 +1198,16 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                         ? entry.suggestedAdvisorName
                         : priorityRequest?.advisorName || advisors[0]?.name || '');
 
+                    const isBeingEdited = editingEntry?.id === entry.id;
+
                     return (
                       <tr
                         key={entry.id}
-                        className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                        className={`transition-colors ${
+                          isBeingEdited
+                            ? 'bg-amber-50/70 dark:bg-amber-500/10'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
                       >
                         <td className="py-3 px-2 text-center font-bold text-slate-500 dark:text-slate-400 text-xs font-mono tabular-nums">
                           {index + 1}
@@ -1155,11 +1309,11 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                             </div>
                           )}
 
-                          {isDone && (
+                          {isInProgress && (
                             <div className="space-y-0.5">
                               <div className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-bold text-[11px]">
                                 <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Đã Tiếp Nhận</span>
+                                <span>{entry.status}</span>
                               </div>
                               <div className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
                                 CV: {entry.advisorName}
@@ -1240,6 +1394,15 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                                     Chuyển
                                   </button>
                                 </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditEntry(entry)}
+                                  title="Sửa thông tin xe này"
+                                  className="p-1.5 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
                               </>
                             )}
 
@@ -1247,7 +1410,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                               <button
                                 type="button"
                                 onClick={() => onRecallFromAdvisor(entry)}
-                                title="Thu hồi về hàng chờ Lễ Tân"
+                                title="Thu hồi về hàng chờ Lễ Tân (nếu chuyển nhầm CV)"
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-amber-500/20 text-slate-700 dark:text-slate-300 hover:text-amber-700 dark:hover:text-amber-300 border border-slate-200 dark:border-slate-700 text-xs font-semibold transition-colors cursor-pointer"
                               >
                                 <RotateCcw className="w-3 h-3" />
@@ -1255,11 +1418,17 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                               </button>
                             )}
 
-                            {canDelete && (
+                            {isInProgress && (
+                              <span className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
+                                Đang xử lý
+                              </span>
+                            )}
+
+                            {canDelete && isWaiting && (
                               <button
                                 type="button"
                                 onClick={() => onDeleteReceptionEntry(entry.id)}
-                                title="Xóa khỏi danh sách"
+                                title="Xóa khỏi hàng chờ"
                                 className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
                               >
                                 <Trash2 className="w-4 h-4" />

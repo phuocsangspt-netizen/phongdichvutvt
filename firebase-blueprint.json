@@ -227,7 +227,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["Chờ Tiếp Nhận", "Đã Xác Nhận", "Đang Làm", "Hoàn Thành", "Đã Hủy"]
+          "enum": ["Chờ Xác Nhận", "Chờ Tiếp Nhận", "Đã Xác Nhận", "Đang Làm", "Hoàn Thành", "Đã Hủy"]
         },
         "priority": {
           "type": "string",
@@ -264,6 +264,10 @@
         "content": {
           "type": "string",
           "maxLength": 1000
+        },
+        "cancelReason": {
+          "type": "string",
+          "maxLength": 300
         },
         "cardColor": {
           "type": "string",

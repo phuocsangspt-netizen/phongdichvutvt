@@ -16,7 +16,6 @@ import {
   XCircle,
   Car,
   Hourglass,
-  ArrowRightCircle,
   UserCheck,
   ChevronDown,
   Save,
@@ -37,10 +36,6 @@ interface AdvisorTabProps {
   now: Date;
   onSelectAppointment: (appointment: Appointment) => void;
   onUpdateReceptionStatus: (entry: ReceptionEntry) => Promise<void> | void;
-  onStartReceivingVehicle: (
-    entry: ReceptionEntry,
-    targetAdvisorName: string
-  ) => Promise<void>;
   onReturnToWaitingQueue: (entry: ReceptionEntry) => Promise<void>;
   onRequestPickup: (note?: string) => Promise<void>;
   onCancelPickupRequest: (requestId: string) => Promise<void>;
@@ -184,7 +179,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
   currentUser,
   now,
   onUpdateReceptionStatus,
-  onStartReceivingVehicle,
   onReturnToWaitingQueue,
   onRequestPickup,
   onCancelPickupRequest,
@@ -197,9 +191,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
   );
   const [pickupNote, setPickupNote] = useState('');
   const [isSubmittingRequest, setIsSubmittingRequest] = useState(false);
-
-  const [claimingId, setClaimingId] = useState<string | null>(null);
-  const [managerRowAdvisor, setManagerRowAdvisor] = useState<Record<string, string>>({});
 
   const [selectedEntry, setSelectedEntry] = useState<ReceptionEntry | null>(null);
   const [isUpdatingEntry, setIsUpdatingEntry] = useState(false);
@@ -359,25 +350,13 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     );
   }, [deliveredTodayVehicles, deliveredVehicles, historyScope, historySearch]);
 
-  const canStartWaitingEntry = (entry: ReceptionEntry) => {
-    if (entry.status !== 'Chờ Tiếp Nhận') return false;
-    if (isManager) return true;
-    if (isAdvisorRole && currentUser.permissions.canUpdateVehicleStatus) {
-      return (
-        !entry.advisorName ||
-        entry.advisorName.trim() === '' ||
-        entry.advisorName === currentUser.fullName
-      );
-    }
-    return false;
-  };
-
   const canModifyEntry = (entry: ReceptionEntry) => {
     if (isManager) return true;
     if (
       isAdvisorRole &&
       currentUser.permissions.canUpdateVehicleStatus &&
       entry.advisorName === currentUser.fullName &&
+      entry.status !== 'Chờ Tiếp Nhận' &&
       entry.status !== 'Hoàn Thành'
     ) {
       return true;
@@ -400,14 +379,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     return false;
   };
 
-  const resolveTargetAdvisorForWaiting = (entry: ReceptionEntry): string => {
-    if (isAdvisorRole) return currentUser.fullName;
-    if (entry.advisorName && entry.advisorName.trim()) return entry.advisorName;
-    if (managerRowAdvisor[entry.id]) return managerRowAdvisor[entry.id];
-    if (selectedAdvisor !== 'all') return selectedAdvisor;
-    return advisors[0]?.name || currentUser.fullName;
-  };
-
   const findLinkedAppointment = (entry: ReceptionEntry) => {
     if (entry.appointmentId) {
       const byId = appointments.find((a) => a.id === entry.appointmentId);
@@ -417,27 +388,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     return appointments.find(
       (a) => a.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === norm
     );
-  };
-
-  const handleStartReceiving = async (
-    entry: ReceptionEntry,
-    overrideAdvisorName?: string
-  ) => {
-    if (!canStartWaitingEntry(entry)) return;
-    const targetName = (
-      overrideAdvisorName || resolveTargetAdvisorForWaiting(entry)
-    ).trim();
-    if (!targetName) return;
-
-    setClaimingId(entry.id);
-    try {
-      await onStartReceivingVehicle(entry, targetName);
-      if (selectedEntry?.id === entry.id) {
-        setSelectedEntry(null);
-      }
-    } finally {
-      setClaimingId(null);
-    }
   };
 
   const handleOpenDetail = (entry: ReceptionEntry) => {
@@ -743,7 +693,7 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                   <th className="py-3 px-4 min-w-[140px]">LOẠI HÌNH</th>
                   <th className="py-3 px-4 min-w-[160px]">TÊN KH</th>
                   <th className="py-3 px-4 min-w-[170px]">GIỜ HẸN / NỘI DUNG</th>
-                  <th className="py-3 px-4 text-right min-w-[170px]">THAO TÁC</th>
+                  <th className="py-3 px-4 text-right min-w-[150px]">ĐIỀU PHỐI</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
@@ -754,8 +704,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                   );
                   const linkedApt = findLinkedAppointment(entry);
                   const bookedContent = entry.appointmentContent || linkedApt?.content;
-                  const canStart = canStartWaitingEntry(entry);
-                  const targetManagerAdvisor = resolveTargetAdvisorForWaiting(entry);
 
                   return (
                     <tr
@@ -841,47 +789,10 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                         )}
                       </td>
 
-                      <td
-                        className="py-3 px-4 text-right whitespace-nowrap"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {canStart ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            {isManager && !isAssignedToAdvisor && selectedAdvisor === 'all' && (
-                              <select
-                                value={targetManagerAdvisor}
-                                onChange={(e) =>
-                                  setManagerRowAdvisor((prev) => ({
-                                    ...prev,
-                                    [entry.id]: e.target.value,
-                                  }))
-                                }
-                                className="px-2 py-1.5 bg-slate-50 dark:bg-[#182337] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 text-xs focus:outline-none max-w-[130px]"
-                              >
-                                {advisors.map((a) => (
-                                  <option key={a.id} value={a.name} className={modalOptionClass}>
-                                    {a.name}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                            <button
-                              type="button"
-                              disabled={claimingId === entry.id}
-                              onClick={() =>
-                                handleStartReceiving(entry, targetManagerAdvisor)
-                              }
-                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                            >
-                              <ArrowRightCircle className="w-3.5 h-3.5" />
-                              <span>
-                                {claimingId === entry.id ? 'Đang nhận...' : 'Tiếp Nhận'}
-                              </span>
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">Đang chờ</span>
-                        )}
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400 text-[11px] font-medium">
+                          Chờ Lễ Tân chuyển
+                        </span>
                       </td>
                     </tr>
                   );
@@ -1435,22 +1346,8 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
               {/* Bottom Action Buttons */}
               <div className="pt-2 flex items-center justify-between gap-2.5 flex-wrap">
                 {selectedEntry.status === 'Chờ Tiếp Nhận' ? (
-                  <div className="flex items-center gap-2.5">
-                    {canStartWaitingEntry(selectedEntry) && (
-                      <button
-                        type="button"
-                        disabled={claimingId === selectedEntry.id}
-                        onClick={() => handleStartReceiving(selectedEntry)}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <ArrowRightCircle className="w-4 h-4" />
-                        <span>
-                          {claimingId === selectedEntry.id
-                            ? 'Đang nhận xe...'
-                            : 'Bắt Đầu Tiếp Nhận'}
-                        </span>
-                      </button>
-                    )}
+                  <div className="w-full text-xs text-slate-500 dark:text-slate-400">
+                    Xe đang chờ điều phối từ bảng <strong>Lễ Tân</strong>.
                   </div>
                 ) : (
                   canModifyEntry(selectedEntry) && (
