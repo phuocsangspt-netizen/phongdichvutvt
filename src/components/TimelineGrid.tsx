@@ -232,23 +232,23 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
     <div className="flex flex-col relative min-w-0">
       {/* Shift Header Row (36px) */}
       <div className="h-9 px-3 bg-[#FAFAFA] dark:bg-[#141417] border-b border-[#E2E8F0] dark:border-[#27272A] flex items-center justify-between">
-        <span className="text-[11px] font-semibold tracking-wider text-[#52525B] dark:text-[#A1A1AA] uppercase">
+        <span className="text-xs font-bold tracking-wide text-[#52525B] dark:text-[#A1A1AA] uppercase">
           {shiftLabel}
         </span>
-        <span className="font-mono text-[11px] font-medium text-[#71717A] dark:text-[#A1A1AA] tabular-nums">
+        <span className="text-xs font-semibold text-[#71717A] dark:text-[#A1A1AA] tabular-nums">
           {vehicleCount} xe
         </span>
       </div>
 
-      {/* Time Ruler Row (32px) */}
-      <div className="h-8 grid grid-cols-7 bg-[#FFFFFF] dark:bg-[#18181B] border-b border-[#E2E8F0] dark:border-[#27272A]">
+      {/* Time Ruler Row (40px) */}
+      <div className="h-10 grid grid-cols-7 bg-[#FFFFFF] dark:bg-[#18181B] border-b border-[#E2E8F0] dark:border-[#27272A]">
         {slots.map((slot, idx) => {
           const slotLocked = isSlotInPast(currentDate, slot, now);
           const isHalfHour = slot.endsWith(':30');
           return (
             <div
               key={`${keyPrefix}-ruler-${slot}`}
-              className={`px-2 flex items-center justify-between font-mono text-[11px] tabular-nums select-none ${
+              className={`px-2 flex items-center justify-between text-[13px] sm:text-sm tabular-nums select-none ${
                 idx === 0
                   ? ''
                   : isHalfHour
@@ -256,14 +256,14 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                   : 'border-l border-solid border-[#E2E8F0] dark:border-[#27272A]'
               } ${
                 slotLocked
-                  ? 'text-[#A1A1AA] dark:text-[#52525B]'
+                  ? 'text-[#A1A1AA] dark:text-[#52525B] font-medium'
                   : isHalfHour
-                  ? 'text-[#71717A] dark:text-[#71717A]'
-                  : 'text-[#18181B] dark:text-[#D4D4D8] font-semibold'
+                  ? 'text-[#52525B] dark:text-[#A1A1AA] font-medium'
+                  : 'text-[#18181B] dark:text-[#F4F4F5] font-bold'
               }`}
             >
               <span>{slot}</span>
-              {slotLocked && <Lock className="w-2.5 h-2.5 opacity-45 shrink-0" />}
+              {slotLocked && <Lock className="w-3 h-3 opacity-45 shrink-0" />}
             </div>
           );
         })}
@@ -273,9 +273,9 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
       {livePercent !== null && (
         <div
           style={{ left: `${livePercent}%` }}
-          className="absolute top-9 bottom-0 w-[1.5px] bg-[#EF4444] z-25 pointer-events-none"
+          className="absolute top-9 bottom-0 w-[1.5px] bg-[#EF4444] z-[25] pointer-events-none"
         >
-          <span className="absolute -top-[19px] left-1/2 -translate-x-1/2 px-1.5 py-[2px] rounded-[4px] bg-[#EF4444] text-white font-mono text-[10px] font-bold leading-none tabular-nums whitespace-nowrap shadow-xs">
+          <span className="absolute -top-[21px] left-1/2 -translate-x-1/2 px-2 py-[3px] rounded-[4px] bg-[#EF4444] text-white text-[11px] font-bold leading-none tabular-nums whitespace-nowrap shadow-xs">
             {currentTimeString}
           </span>
         </div>
@@ -393,13 +393,13 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                       {/* Top Row: License Plate + 22px Advisor Initials Avatar */}
                       <div className="flex items-center justify-between gap-1 min-w-0">
                         <span
-                          className={`font-mono font-bold text-[12px] tracking-tight truncate tabular-nums leading-none ${chip.plate}`}
+                          className={`font-bold text-[13px] tracking-tight truncate tabular-nums leading-none ${chip.plate}`}
                         >
                           {apt.licensePlate}
                         </span>
                         <span
                           title={`Cố vấn: ${apt.advisorName || 'Chưa phân công'}`}
-                          className="w-[22px] h-[22px] rounded-full shrink-0 flex items-center justify-center text-[9px] font-bold tracking-tight bg-white/90 text-[#18181B] dark:bg-[#18181B] dark:text-[#F4F4F5] border border-black/5 dark:border-white/10 select-none"
+                          className="w-[22px] h-[22px] rounded-full shrink-0 flex items-center justify-center text-[9.5px] font-bold tracking-tight bg-white/90 text-[#18181B] dark:bg-[#18181B] dark:text-[#F4F4F5] border border-black/5 dark:border-white/10 select-none"
                         >
                           {advisorInitials}
                         </span>
@@ -409,7 +409,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                       <div className="flex items-center justify-between gap-1.5 min-w-0">
                         <span
                           title={apt.advisorName || 'Chưa phân công'}
-                          className={`text-[11px] font-semibold truncate leading-tight ${chip.advisor}`}
+                          className={`text-[12px] font-semibold truncate leading-tight ${chip.advisor}`}
                         >
                           {advisorDisplayName}
                         </span>
@@ -417,7 +417,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                         {!isSingleSlot && serviceLabel && (
                           <span
                             title={serviceLabel}
-                            className={`px-1.5 py-[2px] rounded-[4px] text-[10px] font-medium truncate max-w-[116px] shrink-0 leading-tight ${chip.serviceTag}`}
+                            className={`px-1.5 py-[2px] rounded-[4px] text-[10.5px] font-medium truncate max-w-[120px] shrink-0 leading-tight ${chip.serviceTag}`}
                           >
                             {serviceLabel}
                           </span>
@@ -448,7 +448,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <div className="px-3.5 py-0.5 text-xs sm:text-[13px] font-semibold font-mono text-[#18181B] dark:text-[#F4F4F5] tracking-wide tabular-nums select-none">
+            <div className="px-3.5 py-0.5 text-sm font-bold text-[#18181B] dark:text-[#F4F4F5] tracking-normal tabular-nums select-none">
               {formatDateDisplay(currentDate)}
             </div>
             <button
@@ -515,7 +515,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             <span>Hoàn thành</span>
           </div>
 
-          <div className="flex items-center gap-1.5 pl-3 border-l border-[#E2E8F0] dark:border-[#27272A] font-mono text-[11px] font-semibold text-[#EF4444] tabular-nums">
+          <div className="flex items-center gap-1.5 pl-3 border-l border-[#E2E8F0] dark:border-[#27272A] text-xs font-bold text-[#EF4444] tabular-nums">
             <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
             <span>{currentTimeString}</span>
           </div>
@@ -524,15 +524,15 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
 
       {/* Seamless Unified Service Bay Timeline: [Bay Sidebar 156px | Morning 7 slots | Lunch 44px | Afternoon 7 slots] */}
       <div className="overflow-x-auto w-full">
-        <div className="w-full min-w-[1440px] grid grid-cols-[156px_minmax(0,1fr)_44px_minmax(0,1fr)] bg-[#FFFFFF] dark:bg-[#111114]">
+        <div className="w-full min-w-[1440px] grid grid-cols-[156px_minmax(0,1fr)_48px_minmax(0,1fr)] bg-[#FFFFFF] dark:bg-[#111114]">
           {/* Column 1: Sticky Left Service Bay Sidebar */}
           <div className="sticky left-0 z-30 flex flex-col bg-[#FFFFFF] dark:bg-[#141417] border-r border-[#E2E8F0] dark:border-[#27272A]">
-            {/* Corner Header matching Shift Header (36px) + Time Ruler (32px) = 68px */}
-            <div className="h-[68px] px-3 bg-[#FAFAFA] dark:bg-[#141417] border-b border-[#E2E8F0] dark:border-[#27272A] flex flex-col justify-center">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:text-[#A1A1AA]">
+            {/* Corner Header matching Shift Header (36px) + Time Ruler (40px) = 76px */}
+            <div className="h-[76px] px-3 bg-[#FAFAFA] dark:bg-[#141417] border-b border-[#E2E8F0] dark:border-[#27272A] flex flex-col justify-center">
+              <span className="text-xs font-bold uppercase tracking-wide text-[#52525B] dark:text-[#A1A1AA]">
                 Khoang dịch vụ
               </span>
-              <span className="font-mono text-[11px] text-[#71717A] dark:text-[#71717A] tabular-nums mt-0.5">
+              <span className="text-xs font-medium text-[#71717A] dark:text-[#A1A1AA] tabular-nums mt-0.5">
                 {activeDayAppointments.length} lịch hẹn
               </span>
             </div>
@@ -563,17 +563,17 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                           bay.category
                         )}`}
                       />
-                      <span className="text-[12px] font-semibold text-[#18181B] dark:text-[#F4F4F5] truncate">
+                      <span className="text-[13px] font-semibold text-[#18181B] dark:text-[#F4F4F5] truncate">
                         {getBayCategoryDisplay(bay.category)}
                       </span>
                     </div>
                     {bayCount > 0 && (
-                      <span className="font-mono text-[10px] font-medium text-[#71717A] dark:text-[#A1A1AA] tabular-nums shrink-0">
+                      <span className="text-[11px] font-semibold text-[#71717A] dark:text-[#A1A1AA] tabular-nums shrink-0">
                         {bayCount}
                       </span>
                     )}
                   </div>
-                  <span className="pl-4 font-mono text-[10.5px] text-[#71717A] dark:text-[#71717A] tabular-nums mt-0.5">
+                  <span className="pl-4 text-[11.5px] font-medium text-[#71717A] dark:text-[#A1A1AA] tabular-nums mt-0.5">
                     {bay.code}
                   </span>
                 </div>
@@ -590,23 +590,23 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             'morning'
           )}
 
-          {/* Column 3: Seamless 44px Lunch Break Divider (Nghỉ Trưa) */}
-          <div className="w-[44px] flex flex-col relative border-x border-[#E2E8F0] dark:border-[#27272A] select-none">
+          {/* Column 3: Seamless Lunch Break Divider (Nghỉ Trưa) */}
+          <div className="w-[48px] flex flex-col relative border-x border-[#E2E8F0] dark:border-[#27272A] select-none">
             {/* Lunch Shift Header (36px) */}
             <div className="h-9 bg-lunch-hatch border-b border-[#E2E8F0] dark:border-[#27272A] flex items-center justify-center">
-              <span className="text-[9.5px] font-semibold tracking-wider text-[#71717A] dark:text-[#A1A1AA] uppercase">
+              <span className="text-[10.5px] font-bold tracking-wider text-[#71717A] dark:text-[#A1A1AA] uppercase">
                 Trưa
               </span>
             </div>
-            {/* Lunch Time Mark (32px) */}
-            <div className="h-8 bg-lunch-hatch border-b border-[#E2E8F0] dark:border-[#27272A] flex items-center justify-center">
-              <span className="font-mono text-[10px] font-medium text-[#71717A] dark:text-[#71717A] tabular-nums">
+            {/* Lunch Time Mark (40px) */}
+            <div className="h-10 bg-lunch-hatch border-b border-[#E2E8F0] dark:border-[#27272A] flex items-center justify-center">
+              <span className="text-xs font-semibold text-[#52525B] dark:text-[#A1A1AA] tabular-nums">
                 11:30
               </span>
             </div>
             {/* Full-height Diagonal Hatched Lunch Body */}
             <div className="flex-1 bg-lunch-hatch flex items-center justify-center relative">
-              <span className="[writing-mode:vertical-rl] rotate-180 font-mono text-[10px] font-medium tracking-[0.16em] text-[#71717A] dark:text-[#71717A] uppercase whitespace-nowrap">
+              <span className="[writing-mode:vertical-rl] rotate-180 text-[11px] font-semibold tracking-[0.12em] text-[#71717A] dark:text-[#A1A1AA] uppercase whitespace-nowrap">
                 Nghỉ trưa · 11:30–13:00
               </span>
             </div>
@@ -615,9 +615,9 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             {lunchLivePercent !== null && (
               <div
                 style={{ left: `${lunchLivePercent}%` }}
-                className="absolute top-9 bottom-0 w-[1.5px] bg-[#EF4444] z-25 pointer-events-none"
+                className="absolute top-9 bottom-0 w-[1.5px] bg-[#EF4444] z-[25] pointer-events-none"
               >
-                <span className="absolute -top-[19px] left-1/2 -translate-x-1/2 px-1.5 py-[2px] rounded-[4px] bg-[#EF4444] text-white font-mono text-[10px] font-bold leading-none tabular-nums whitespace-nowrap shadow-xs">
+                <span className="absolute -top-[21px] left-1/2 -translate-x-1/2 px-2 py-[3px] rounded-[4px] bg-[#EF4444] text-white text-[11px] font-bold leading-none tabular-nums whitespace-nowrap shadow-xs">
                   {currentTimeString}
                 </span>
               </div>
