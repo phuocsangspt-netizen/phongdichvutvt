@@ -99,10 +99,13 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
     setIsProcessing(true);
     setMessage(null);
     try {
-      await googleSignIn();
+      const result = await googleSignIn();
+      if (!result) return;
       setMessage({ type: 'success', text: 'Đã cấp quyền truy cập Google Sheets thành công!' });
     } catch (err: any) {
-      console.error(err);
+      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
+        return;
+      }
       setMessage({ type: 'error', text: err.message || 'Cấp quyền thất bại. Vui lòng thử lại.' });
     } finally {
       setIsProcessing(false);

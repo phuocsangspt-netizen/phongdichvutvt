@@ -60,18 +60,13 @@ import {
 } from './services/firestoreService';
 import { exportAllToGoogleSheets } from './services/googleSheets';
 import {
-  addDaysToDateString,
-  addMonthsToDateString,
   getLocalDateString,
   getNextAvailableSlot,
   isSlotInPast,
 } from './utils/timeSlots';
 import { AuthGate } from './components/AuthGate';
-import { Header, AppointmentViewMode } from './components/Header';
+import { Header } from './components/Header';
 import { TimelineGrid } from './components/TimelineGrid';
-import { WeekCalendarView } from './components/WeekCalendarView';
-import { MonthCalendarView } from './components/MonthCalendarView';
-import { TableView } from './components/TableView';
 import { ReceptionTab } from './components/ReceptionTab';
 import { AdvisorTab } from './components/AdvisorTab';
 import { AppointmentModal } from './components/AppointmentModal';
@@ -197,7 +192,6 @@ export default function App() {
 
   const [activeMainTab, setActiveMainTab] = useState<MainTab>('dat_hen');
   const [hasInitializedTab, setHasInitializedTab] = useState<boolean>(false);
-  const [viewMode, setViewMode] = useState<AppointmentViewMode>('day');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAdvisorFilter, setSelectedAdvisorFilter] = useState('');
   const [selectedStatusFilter, setSelectedStatusFilter] = useState('');
@@ -375,27 +369,20 @@ export default function App() {
       staffProfile && (staffProfile.role === 'quan_ly' || staffProfile.permissions.canAccessLeTan)
     );
 
-  // Scoped date windows for 100 vehicles/day scale (zero unbounded all-time subscriptions)
-  const selectedMonthKey = selectedDate.slice(0, 7);
+  // Ultra-lean scoped date windows: always 1 exact day in operational mode (Reports uses its own date range)
   const isReportsView = activeMainTab === 'bao_cao';
   const appointmentDateWindow = useMemo(() => {
-    const todayStr = getLocalDateString(new Date());
     if (isReportsView) {
       return {
         startDate: reportsDateRange.startDate,
         endDate: reportsDateRange.endDate,
       };
     }
-    // Lean month-anchored operational window (~2.2 months instead of 5 months -> >55% fewer reads & RAM)
-    const todayMonthStart = `${todayStr.slice(0, 7)}-01`;
-    const selectedMonthStart = `${selectedMonthKey}-01`;
-    const minAnchor = selectedMonthStart < todayMonthStart ? selectedMonthStart : todayMonthStart;
-    const maxAnchor = selectedMonthStart > todayMonthStart ? selectedMonthStart : todayMonthStart;
     return {
-      startDate: addDaysToDateString(minAnchor, -7),
-      endDate: addMonthsToDateString(maxAnchor, 2),
+      startDate: selectedDate,
+      endDate: selectedDate,
     };
-  }, [isReportsView, reportsDateRange.startDate, reportsDateRange.endDate, selectedMonthKey]);
+  }, [isReportsView, reportsDateRange.startDate, reportsDateRange.endDate, selectedDate]);
 
   const receptionSubscriptionOptions = useMemo(() => {
     if (isEffectiveTvMode) {
@@ -879,35 +866,6 @@ export default function App() {
     currentUser.permissions.canEditAppointments ||
     currentUser.permissions.canCreateAppointments;
 
-  const handleQuickConfirmAppointment = async (apt: Appointment) => {
-    if (!canConfirmAppointments) {
-      showToast('error', 'Tài khoản của bạn không có quyền xác nhận lịch hẹn.');
-      return;
-    }
-    await runExclusiveAction(`confirm_apt_${apt.id}`, async () => {
-      try {
-        await saveAppointmentToFirestore(
-          {
-            ...apt,
-            status: 'Đã Xác Nhận',
-            cardColor: 'purple',
-          },
-          false,
-          currentUser,
-          { skipConflictCheck: true }
-        );
-        showToast('success', `Đã xác nhận lịch hẹn xe ${apt.licensePlate}.`);
-      } catch (err: any) {
-        if (err instanceof AppointmentConflictError) {
-          showToast('error', err.message);
-        } else {
-          showToast('error', 'Không thể xác nhận lịch hẹn này.');
-        }
-        console.error(err);
-      }
-    });
-  };
-
   const handleDeleteAppointment = async (id: string) => {
     if (!currentUser.permissions.canDeleteAppointments && currentUser.role !== 'quan_ly') {
       showToast('error', 'Tài khoản của bạn không có quyền xóa lịch hẹn.');
@@ -1269,7 +1227,6 @@ export default function App() {
         appointments={appointments}
         advisors={activeAdvisors}
         selectedDate={selectedDate}
-        viewMode={viewMode}
         activeMainTab={activeMainTab}
         waitingReceptionCount={waitingCount}
         advisorRequestsCount={advisorRequests.length}
@@ -1283,7 +1240,6 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onTabChange={handleTabChange}
         onSignOut={handleSignOut}
-        onToggleViewMode={setViewMode}
         onDateChange={setSelectedDate}
         onSearchChange={setSearchQuery}
         onAdvisorFilterChange={setSelectedAdvisorFilter}
@@ -1344,73 +1300,20 @@ export default function App() {
               />
             )}
 
-            {activeMainTab === 'dat_hen' &&
-              currentUser.permissions.canAccessDatHen &&
-              (viewMode === 'day' ? (
-                <TimelineGrid
-                  currentDate={selectedDate}
-                  appointments={filteredAppointments}
-                  canCreate={
-                    currentUser.role === 'quan_ly' ||
-                    currentUser.role === 'co_van' ||
-                    currentUser.permissions.canCreateAppointments
-                  }
-                  onDateChange={setSelectedDate}
-                  onSelectSlot={(bayId, timeSlot) => handleOpenNewModal(bayId, timeSlot)}
-                  onEditAppointment={handleEditAppointment}
-                />
-              ) : viewMode === 'week' ? (
-                <WeekCalendarView
-                  currentDate={selectedDate}
-                  appointments={filteredAppointments}
-                  canCreate={
-                    currentUser.role === 'quan_ly' ||
-                    currentUser.role === 'co_van' ||
-                    currentUser.permissions.canCreateAppointments
-                  }
-                  canQuickConfirm={canConfirmAppointments}
-                  onDateChange={setSelectedDate}
-                  onSelectDayTimeline={(dateStr) => {
-                    setSelectedDate(dateStr);
-                    setViewMode('day');
-                  }}
-                  onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
-                  onEditAppointment={handleEditAppointment}
-                  onQuickConfirm={handleQuickConfirmAppointment}
-                />
-              ) : viewMode === 'month' ? (
-                <MonthCalendarView
-                  currentDate={selectedDate}
-                  appointments={filteredAppointments}
-                  canCreate={
-                    currentUser.role === 'quan_ly' ||
-                    currentUser.role === 'co_van' ||
-                    currentUser.permissions.canCreateAppointments
-                  }
-                  onDateChange={setSelectedDate}
-                  onSelectDayTimeline={(dateStr) => {
-                    setSelectedDate(dateStr);
-                    setViewMode('day');
-                  }}
-                  onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
-                  onEditAppointment={handleEditAppointment}
-                />
-              ) : (
-                <TableView
-                  appointments={filteredAppointments}
-                  selectedDate={selectedDate}
-                  searchQuery={searchQuery}
-                  canCreate={
-                    currentUser.role === 'quan_ly' ||
-                    currentUser.role === 'co_van' ||
-                    currentUser.permissions.canCreateAppointments
-                  }
-                  canQuickConfirm={canConfirmAppointments}
-                  onEditAppointment={handleEditAppointment}
-                  onOpenNewModal={() => handleOpenNewModal()}
-                  onQuickConfirm={handleQuickConfirmAppointment}
-                />
-              ))}
+            {activeMainTab === 'dat_hen' && currentUser.permissions.canAccessDatHen && (
+              <TimelineGrid
+                currentDate={selectedDate}
+                appointments={filteredAppointments}
+                canCreate={
+                  currentUser.role === 'quan_ly' ||
+                  currentUser.role === 'co_van' ||
+                  currentUser.permissions.canCreateAppointments
+                }
+                onDateChange={setSelectedDate}
+                onSelectSlot={(bayId, timeSlot) => handleOpenNewModal(bayId, timeSlot)}
+                onEditAppointment={handleEditAppointment}
+              />
+            )}
 
             {activeMainTab === 'co_van' && currentUser.permissions.canAccessCoVan && (
               <AdvisorTab

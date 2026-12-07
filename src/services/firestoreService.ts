@@ -471,7 +471,9 @@ export function subscribeAppointments(
   const path = 'appointments';
   const colRef = collection(db, path);
   const q =
-    options?.startDate && options?.endDate
+    options?.startDate && options?.endDate && options.startDate === options.endDate
+      ? query(colRef, where('appointmentDate', '==', options.startDate))
+      : options?.startDate && options?.endDate
       ? query(
           colRef,
           where('appointmentDate', '>=', options.startDate),

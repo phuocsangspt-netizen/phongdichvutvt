@@ -2,12 +2,8 @@ import React from 'react';
 import {
   Car,
   Search,
-  LayoutGrid,
-  ListFilter,
   Users,
   CalendarDays,
-  CalendarRange,
-  Calendar,
   ClipboardList,
   Settings,
   LogOut,
@@ -27,8 +23,6 @@ import {
 import { SERVICE_TYPE_OPTIONS, STATUS_OPTIONS } from '../data/mockData';
 import { ThemeMode } from '../hooks/useTheme';
 
-export type AppointmentViewMode = 'day' | 'week' | 'month' | 'table';
-
 interface HeaderProps {
   user: User | null;
   currentUser: UserAccount;
@@ -36,7 +30,6 @@ interface HeaderProps {
   appointments: Appointment[];
   advisors: ServiceAdvisor[];
   selectedDate: string;
-  viewMode: AppointmentViewMode;
   activeMainTab: 'dat_hen' | 'le_tan' | 'co_van' | 'bao_cao' | 'cai_dat';
   waitingReceptionCount: number;
   advisorRequestsCount?: number;
@@ -50,7 +43,6 @@ interface HeaderProps {
   onToggleTheme: () => void;
   onTabChange: (tab: 'dat_hen' | 'le_tan' | 'co_van' | 'bao_cao' | 'cai_dat') => void;
   onSignOut: () => void;
-  onToggleViewMode: (mode: AppointmentViewMode) => void;
   onDateChange: (date: string) => void;
   onSearchChange: (query: string) => void;
   onAdvisorFilterChange: (advisor: string) => void;
@@ -64,7 +56,6 @@ export const Header: React.FC<HeaderProps> = ({
   systemSettings,
   advisors,
   selectedDate,
-  viewMode,
   activeMainTab,
   waitingReceptionCount,
   advisorRequestsCount = 0,
@@ -78,7 +69,6 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   onTabChange,
   onSignOut,
-  onToggleViewMode,
   onDateChange,
   onSearchChange,
   onAdvisorFilterChange,
@@ -302,64 +292,9 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </nav>
 
-          {/* Compact inline filter controls & Day/Week/Month/Table switcher on Đặt Hẹn tab */}
+          {/* Compact inline filter controls on Đặt Hẹn tab */}
           {activeMainTab === 'dat_hen' && (
             <div className="flex items-center gap-2 py-1.5 flex-wrap">
-              <div className="inline-flex items-center p-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#111114] border border-[#E2E8F0] dark:border-[#27272A]">
-                <button
-                  type="button"
-                  onClick={() => onToggleViewMode('day')}
-                  title="Lịch theo Ngày (Timeline)"
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] text-xs font-medium transition-colors cursor-pointer ${
-                    viewMode === 'day'
-                      ? 'bg-[#FFFFFF] dark:bg-[#27272A] text-[#18181B] dark:text-[#F4F4F5] shadow-2xs font-semibold'
-                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>Ngày</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onToggleViewMode('week')}
-                  title="Lịch theo Tuần"
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] text-xs font-medium transition-colors cursor-pointer ${
-                    viewMode === 'week'
-                      ? 'bg-[#FFFFFF] dark:bg-[#27272A] text-[#18181B] dark:text-[#F4F4F5] shadow-2xs font-semibold'
-                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                  }`}
-                >
-                  <CalendarRange className="w-3.5 h-3.5" />
-                  <span>Tuần</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onToggleViewMode('month')}
-                  title="Lịch theo Tháng"
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] text-xs font-medium transition-colors cursor-pointer ${
-                    viewMode === 'month'
-                      ? 'bg-[#FFFFFF] dark:bg-[#27272A] text-[#18181B] dark:text-[#F4F4F5] shadow-2xs font-semibold'
-                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                  }`}
-                >
-                  <Calendar className="w-3.5 h-3.5" />
-                  <span>Tháng</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onToggleViewMode('table')}
-                  title="Xem dạng Bảng Danh Sách"
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] text-xs font-medium transition-colors cursor-pointer ${
-                    viewMode === 'table'
-                      ? 'bg-[#FFFFFF] dark:bg-[#27272A] text-[#18181B] dark:text-[#F4F4F5] shadow-2xs font-semibold'
-                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                  }`}
-                >
-                  <ListFilter className="w-3.5 h-3.5" />
-                  <span>Bảng</span>
-                </button>
-              </div>
-
               <div className="relative min-w-[170px] sm:w-52">
                 <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input

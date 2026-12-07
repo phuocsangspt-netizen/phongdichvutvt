@@ -56,32 +56,76 @@ export const subscribeAuthState = (
   });
 };
 
+let popupSignInInFlight = false;
+
+function isPopupDismissedError(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  return code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
+}
+
+function formatPopupAuthError(err: unknown): Error {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === 'auth/popup-blocked') {
+    return new Error(
+      'Trình duyệt đang chặn cửa sổ đăng nhập Google. Vui lòng cho phép mở cửa sổ bật lên (pop-up) và thử lại.'
+    );
+  }
+  if (code === 'auth/network-request-failed') {
+    return new Error('Mất kết nối mạng khi xác thực Google. Vui lòng kiểm tra Internet và thử lại.');
+  }
+  return err instanceof Error ? err : new Error('Đăng nhập Google không thành công. Vui lòng thử lại.');
+}
+
 /**
  * Standard Google Sign-In for dealership staff login (no extra Workspace scopes needed).
+ * Returns null if the user closes/cancels the Google sign-in popup.
  */
-export const signInWithGoogleApp = async (): Promise<User> => {
-  const appProvider = new GoogleAuthProvider();
-  appProvider.setCustomParameters({ prompt: 'select_account' });
-  const result = await signInWithPopup(auth, appProvider);
-  return result.user;
+export const signInWithGoogleApp = async (): Promise<User | null> => {
+  if (popupSignInInFlight) return null;
+  popupSignInInFlight = true;
+  try {
+    const appProvider = new GoogleAuthProvider();
+    appProvider.setCustomParameters({ prompt: 'select_account' });
+    const result = await signInWithPopup(auth, appProvider);
+    return result.user;
+  } catch (err: unknown) {
+    if (isPopupDismissedError(err)) {
+      return null;
+    }
+    throw formatPopupAuthError(err);
+  } finally {
+    popupSignInInFlight = false;
+  }
 };
 
 /**
  * Elevated Google Sign-In requesting Google Sheets & Drive scopes (for Managers/authorized sync).
+ * Returns null if the user closes/cancels the Google sign-in popup.
  */
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
-  const sheetsProvider = new GoogleAuthProvider();
-  SHEETS_SCOPES.forEach((scope) => sheetsProvider.addScope(scope));
-  sheetsProvider.setCustomParameters({ prompt: 'select_account' });
+  if (popupSignInInFlight) return null;
+  popupSignInInFlight = true;
+  try {
+    const sheetsProvider = new GoogleAuthProvider();
+    SHEETS_SCOPES.forEach((scope) => sheetsProvider.addScope(scope));
+    sheetsProvider.setCustomParameters({ prompt: 'select_account' });
 
-  const result = await signInWithPopup(auth, sheetsProvider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (!credential?.accessToken) {
-    throw new Error('Không thể lấy Access Token từ Google Authentication');
+    const result = await signInWithPopup(auth, sheetsProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Không thể lấy Access Token từ Google Authentication');
+    }
+
+    cachedAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    if (isPopupDismissedError(err)) {
+      return null;
+    }
+    throw formatPopupAuthError(err);
+  } finally {
+    popupSignInInFlight = false;
   }
-
-  cachedAccessToken = credential.accessToken;
-  return { user: result.user, accessToken: cachedAccessToken };
 };
 
 export const getAccessToken = async (): Promise<string | null> => {

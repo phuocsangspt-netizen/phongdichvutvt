@@ -515,7 +515,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     {
       id: 'dat_hen',
       title: 'Đặt Hẹn',
-      subtitle: 'Lịch Ngày / Tuần / Tháng / Danh sách & chống trùng 4 tầng',
+      subtitle: 'Lịch Ngày theo khoang & chống trùng 4 tầng',
       items: [
         {
           key: 'canAccessDatHen',
@@ -611,7 +611,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }>;
   }> = [
     {
-      section: '1. Đặt Hẹn (Lịch Ngày · Tuần · Tháng · Danh sách)',
+      section: '1. Đặt Hẹn (Lịch Ngày theo khoang)',
       rows: [
         {
           feature: 'Xem toàn bộ lịch hẹn, tìm kiếm & lọc',
