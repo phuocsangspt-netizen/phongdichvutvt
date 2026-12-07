@@ -136,6 +136,17 @@ export const Header: React.FC<HeaderProps> = ({
               {systemSettings.branchName || 'Phòng dịch vụ'}
             </span>
           </div>
+          <span
+            aria-hidden="true"
+            className="hidden sm:block h-6 w-px bg-[#E2E8F0] dark:bg-[#27272A] shrink-0 ml-1"
+          />
+          <div className="flex items-center shrink-0 dark:bg-white dark:px-2 dark:py-0.5 dark:rounded-md">
+            <img
+              src="/assets/aistudio/LOGO_TVT-01_5546f4c2.png"
+              alt="Logo Toyota Vũng Tàu"
+              className="h-8 sm:h-9 w-auto object-contain select-none"
+            />
+          </div>
         </div>
 
         {/* Top-Right Controls: Light/Dark Mode + Authenticated Account */}
