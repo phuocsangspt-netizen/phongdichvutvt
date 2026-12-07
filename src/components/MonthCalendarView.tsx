@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Appointment } from '../types/appointment';
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import {
@@ -9,6 +9,7 @@ import {
   isPastDate,
   parseLocalDate,
 } from '../utils/timeSlots';
+import { useLiveClock } from '../hooks/useWorkshopRuntime';
 
 interface MonthCalendarViewProps {
   currentDate: string;
@@ -27,22 +28,48 @@ export const MonthCalendarView: React.FC<MonthCalendarViewProps> = ({
   currentDate,
   appointments,
   canCreate,
-  now = new Date(),
+  now: nowProp,
   onDateChange,
   onSelectDayTimeline,
   onCreateForDate,
   onEditAppointment,
 }) => {
+  const liveNow = useLiveClock(30000);
+  const now = nowProp ?? liveNow;
   const todayStr = getLocalDateString(now);
   const anchor = parseLocalDate(currentDate);
   const monthLabel = `Tháng ${String(anchor.getMonth() + 1).padStart(2, '0')} / ${anchor.getFullYear()}`;
   const monthPrefix = `${anchor.getFullYear()}-${String(anchor.getMonth() + 1).padStart(2, '0')}`;
-  const cells = getMonthCalendarGrid(currentDate);
+  const cells = useMemo(() => getMonthCalendarGrid(currentDate), [currentDate]);
 
-  const monthAppointments = appointments.filter((a) => a.appointmentDate.startsWith(monthPrefix));
-  const activeMonthCount = monthAppointments.filter((a) => a.status !== 'Đã Hủy').length;
-  const cancelledMonthCount = monthAppointments.filter((a) => a.status === 'Đã Hủy').length;
-  const completedMonthCount = monthAppointments.filter((a) => a.status === 'Hoàn Thành').length;
+  const { dayAppointmentsMap, activeMonthCount, cancelledMonthCount, completedMonthCount } =
+    useMemo(() => {
+      const map = new Map<string, Appointment[]>();
+      let active = 0;
+      let cancelled = 0;
+      let completed = 0;
+
+      for (const a of appointments) {
+        const bucket = map.get(a.appointmentDate);
+        if (bucket) bucket.push(a);
+        else map.set(a.appointmentDate, [a]);
+
+        if (a.appointmentDate.startsWith(monthPrefix)) {
+          if (a.status === 'Đã Hủy') cancelled++;
+          else active++;
+          if (a.status === 'Hoàn Thành') completed++;
+        }
+      }
+
+      map.forEach((list) => list.sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime)));
+
+      return {
+        dayAppointmentsMap: map,
+        activeMonthCount: active,
+        cancelledMonthCount: cancelled,
+        completedMonthCount: completed,
+      };
+    }, [appointments, monthPrefix]);
 
   const getChipStyle = (status: Appointment['status']) => {
     switch (status) {
@@ -137,9 +164,7 @@ export const MonthCalendarView: React.FC<MonthCalendarViewProps> = ({
               const isToday = cell.dateStr === todayStr;
               const isSelected = cell.dateStr === currentDate;
               const isPast = isPastDate(cell.dateStr, now);
-              const dayApts = appointments
-                .filter((a) => a.appointmentDate === cell.dateStr)
-                .sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime));
+              const dayApts = dayAppointmentsMap.get(cell.dateStr) || [];
               const activeDayApts = dayApts.filter((a) => a.status !== 'Đã Hủy');
               const visibleApts = dayApts.slice(0, 3);
               const overflowCount = dayApts.length - visibleApts.length;

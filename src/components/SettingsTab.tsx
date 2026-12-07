@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   AccessRequest,
   AuditLogEntry,
@@ -26,20 +27,22 @@ import {
   Settings,
   Mail,
   Phone,
-  FileSpreadsheet,
-  ExternalLink,
-  RefreshCw,
   Database,
-  Radio,
+  RefreshCw,
   Clock,
   History,
   UserCheck,
   Building2,
   RotateCcw,
+  HardDrive,
 } from 'lucide-react';
+import { StorageMaintenancePanel } from './StorageMaintenancePanel';
+import { GoogleSheetsPanel } from './GoogleSheetsPanel';
 
 interface SettingsTabProps {
   currentUser: UserAccount;
+  firebaseUser: User | null;
+  hasExistingWorkshopData: boolean;
   userAccounts: UserAccount[];
   accessRequests: AccessRequest[];
   auditLogs: AuditLogEntry[];
@@ -49,14 +52,14 @@ interface SettingsTabProps {
   onDeleteStaffAccount: (staffId: string, label: string) => Promise<void>;
   onRejectAccessRequest: (requestId: string) => Promise<void>;
   onUpdateSheetsConfig: (config: GoogleSheetsConfig) => void;
-  onOpenSheetsModal: () => void;
-  onTriggerSyncNow: () => Promise<void>;
   onUpdateSystemSettings: (settings: SystemSettings) => Promise<void>;
   onSeedSampleData?: () => Promise<void>;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   currentUser,
+  firebaseUser,
+  hasExistingWorkshopData,
   userAccounts,
   accessRequests,
   auditLogs,
@@ -66,12 +69,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onDeleteStaffAccount,
   onRejectAccessRequest,
   onUpdateSheetsConfig,
-  onOpenSheetsModal,
-  onTriggerSyncNow,
   onUpdateSystemSettings,
   onSeedSampleData,
 }) => {
-  const [subTab, setSubTab] = useState<'staff' | 'permissions' | 'audit' | 'storage'>('staff');
+  const isManager = currentUser.role === 'quan_ly';
+  const [subTab, setSubTab] = useState<'staff' | 'permissions' | 'audit' | 'capacity' | 'storage'>('staff');
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -82,13 +84,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     text: string;
   } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [isSyncingNow, setIsSyncingNow] = useState(false);
+  const [isSavingWorkshop, setIsSavingWorkshop] = useState(false);
   const [syncingRole, setSyncingRole] = useState<UserRole | null>(null);
 
   const [workshopName, setWorkshopName] = useState(systemSettings.workshopName);
   const [branchName, setBranchName] = useState(systemSettings.branchName);
   const [hotline, setHotline] = useState(systemSettings.phoneNumber);
   const [address, setAddress] = useState(systemSettings.address);
+
+  useEffect(() => {
+    setWorkshopName(systemSettings.workshopName);
+    setBranchName(systemSettings.branchName);
+    setHotline(systemSettings.phoneNumber);
+    setAddress(systemSettings.address);
+  }, [
+    systemSettings.workshopName,
+    systemSettings.branchName,
+    systemSettings.phoneNumber,
+    systemSettings.address,
+  ]);
 
   const [formEmail, setFormEmail] = useState('');
   const [formFullName, setFormFullName] = useState('');
@@ -295,34 +309,31 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
-  const handleManualPush = async () => {
-    setIsSyncingNow(true);
-    try {
-      await onTriggerSyncNow();
-      setFeedbackMessage({
-        type: 'success',
-        text: 'Đã hoàn tất sao lưu đồng bộ lên Google Sheets!',
-      });
-    } catch (e: any) {
-      setFeedbackMessage({ type: 'error', text: e.message || 'Lỗi khi đồng bộ lên Google Sheets' });
-    } finally {
-      setIsSyncingNow(false);
-    }
-  };
-
   const handleSaveWorkshopSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isManager || isSavingWorkshop) return;
+
+    const trimmedName = workshopName.trim();
+    if (!trimmedName) {
+      setFeedbackMessage({ type: 'error', text: 'Vui lòng nhập Tên Xưởng Dịch Vụ.' });
+      return;
+    }
+
+    setIsSavingWorkshop(true);
+    setFeedbackMessage(null);
     try {
       await onUpdateSystemSettings({
         ...systemSettings,
-        workshopName: workshopName.trim() || 'Hãng Xe Auto Service',
-        branchName: branchName.trim() || 'Vũng Tàu',
+        workshopName: trimmedName,
+        branchName: branchName.trim() || 'Phòng dịch vụ',
         phoneNumber: hotline.trim(),
         address: address.trim(),
       });
       setFeedbackMessage({ type: 'success', text: 'Đã lưu cấu hình xưởng dịch vụ!' });
     } catch (err: any) {
       setFeedbackMessage({ type: 'error', text: err?.message || 'Lỗi lưu cấu hình xưởng.' });
+    } finally {
+      setIsSavingWorkshop(false);
     }
   };
 
@@ -455,7 +466,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         ? 'Xem, tạo, sửa, xác nhận, đổi giờ, hủy & xóa lịch hẹn'
         : 'Xem, tạo, sửa, xác nhận, đổi giờ & hủy lịch (trước khi xe check-in)'
       : perms.canCreateAppointments
-      ? 'Xem lịch & tạo mới (trạng thái khóa cứng Chờ Xác Nhận), không sửa/hủy lịch đã có'
+      ? 'Xem lịch, tạo mới & xác nhận lịch hẹn (chuyển Đã Xác Nhận), không sửa/hủy lịch đã có'
       : 'Chỉ xem toàn bộ lịch hẹn';
 
     const leTanSummary = !perms.canAccessLeTan
@@ -513,11 +524,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         },
         {
           key: 'canCreateAppointments',
-          label: 'Tạo lịch hẹn mới (tự khóa Chờ Xác Nhận nếu tắt quyền Sửa)',
+          label: 'Tạo lịch hẹn mới & xác nhận hẹn (Chờ / Đã Xác Nhận)',
         },
         {
           key: 'canEditAppointments',
-          label: 'Sửa, xác nhận, đổi giờ & hủy lịch hẹn (trước khi check-in)',
+          label: 'Sửa thông tin, đổi giờ & hủy lịch hẹn (trước khi check-in)',
         },
         {
           key: 'canDeleteAppointments',
@@ -611,29 +622,36 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         },
         {
           feature: 'Tạo lịch hẹn mới & phân bổ khoang / khung giờ xưởng',
-          quan_ly: { label: 'Có', detail: 'Mặc định Đã Xác Nhận', tone: 'full' },
+          quan_ly: { label: 'Có', detail: 'Chọn Chờ / Đã Xác Nhận', tone: 'full' },
           dat_hen: { label: 'Có', detail: 'Chọn Chờ / Đã Xác Nhận', tone: 'full' },
           le_tan: {
-            label: 'Khóa Chờ Xác Nhận',
-            detail: 'Tự chọn khoang & thời lượng trống',
-            tone: 'limited',
+            label: 'Có',
+            detail: 'Chọn Chờ / Đã Xác Nhận · tự chọn khoang',
+            tone: 'full',
           },
           co_van: {
-            label: 'Khóa Chờ Xác Nhận',
-            detail: 'Tự chọn khoang, mặc định tên mình',
-            tone: 'limited',
+            label: 'Có',
+            detail: 'Chọn Chờ / Đã Xác Nhận · mặc định tên mình',
+            tone: 'full',
           },
         },
         {
-          feature: 'Chỉnh sửa, xác nhận, đổi giờ & hủy lịch hẹn',
+          feature: 'Xác nhận lịch hẹn (Chờ Xác Nhận → Đã Xác Nhận)',
+          quan_ly: { label: 'Có', tone: 'full' },
+          dat_hen: { label: 'Có', tone: 'full' },
+          le_tan: { label: 'Có', tone: 'full' },
+          co_van: { label: 'Có', tone: 'full' },
+        },
+        {
+          feature: 'Chỉnh sửa thông tin, đổi giờ & hủy lịch hẹn',
           quan_ly: { label: 'Toàn quyền', detail: 'Mọi trạng thái', tone: 'full' },
           dat_hen: {
-            label: 'Độc quyền duyệt',
+            label: 'Có',
             detail: 'Chỉ trước khi xe check-in',
             tone: 'limited',
           },
-          le_tan: { label: 'Khóa', detail: 'Chỉ xem lịch đã tạo', tone: 'locked' },
-          co_van: { label: 'Khóa', detail: 'Chỉ xem lịch đã tạo', tone: 'locked' },
+          le_tan: { label: 'Khóa', detail: 'Chỉ xem & xác nhận hẹn', tone: 'locked' },
+          co_van: { label: 'Khóa', detail: 'Chỉ xem & xác nhận hẹn', tone: 'locked' },
         },
         {
           feature: 'Xóa vĩnh viễn lịch hẹn',
@@ -808,29 +826,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {(currentUser.role === 'quan_ly' || currentUser.permissions.canSyncSheets) && (
-            <button
-              type="button"
-              onClick={onOpenSheetsModal}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
-                sheetsConfig.syncStatus === 'syncing'
-                  ? 'bg-blue-50 dark:bg-blue-500/15 border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-200'
-                  : sheetsConfig.isAutoSyncEnabled && sheetsConfig.spreadsheetId
-                  ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/35 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-500/20'
-                  : 'bg-slate-100 hover:bg-slate-200/80 dark:bg-[#161f30] dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
-              }`}
-            >
-              <FileSpreadsheet
-                className={`w-3.5 h-3.5 ${
-                  sheetsConfig.syncStatus === 'syncing'
-                    ? 'text-blue-600 dark:text-blue-400 animate-spin'
-                    : 'text-emerald-600 dark:text-emerald-400'
-                }`}
-              />
-              <span>{sheetsConfig.spreadsheetId ? 'Google Sheets' : 'Kết nối Sheets'}</span>
-            </button>
-          )}
-
           <div className="flex items-center gap-1 bg-slate-100 dark:bg-[#0b1120] p-1 rounded-lg border border-slate-200 dark:border-slate-800 flex-wrap">
             <button
               type="button"
@@ -882,6 +877,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             >
               <History className="w-3.5 h-3.5" />
               <span className="tabular-nums">Nhật Ký ({auditLogs.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('capacity')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                subTab === 'capacity'
+                  ? 'bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>Dung Lượng</span>
             </button>
 
             <button
@@ -1433,134 +1441,58 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       )}
 
+      {/* SUB-TAB: STORAGE CAPACITY & OLD DATA PRUNING */}
+      {subTab === 'capacity' && <StorageMaintenancePanel currentUser={currentUser} />}
+
       {/* SUB-TAB 3: CLOUD FIRESTORE & GOOGLE SHEETS CONFIG */}
       {subTab === 'storage' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
-                  <FileSpreadsheet className="w-5 h-5" />
-                </div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Cloud Firestore &amp; Google Sheets
-                </h3>
-              </div>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 text-[11px] font-bold">
-                <Radio className="w-3 h-3" />
-                Firestore Live
-              </span>
-            </div>
-
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">Google Sheets:</span>
-                <span className="font-semibold text-slate-900 dark:text-white">
-                  {sheetsConfig.spreadsheetId ? 'Đã liên kết' : 'Chưa liên kết'}
-                </span>
-              </div>
-              {sheetsConfig.lastSyncedAt && (
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Đồng bộ gần nhất:</span>
-                  <span className="font-mono text-emerald-700 dark:text-emerald-300">
-                    {sheetsConfig.lastSyncedAt}
-                  </span>
-                </div>
-              )}
-              {sheetsConfig.spreadsheetUrl && (
-                <a
-                  href={sheetsConfig.spreadsheetUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 text-blue-600 dark:text-blue-400 hover:underline font-semibold pt-1"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Mở file Google Sheets</span>
-                </a>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
-                Chu kỳ tự động đồng bộ:
-              </label>
-              <div className="flex items-center gap-2 flex-wrap">
-                {[10, 15, 30, 60].map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSheetsConfig({ ...sheetsConfig, syncIntervalSeconds: sec })
-                    }
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                      sheetsConfig.syncIntervalSeconds === sec
-                        ? 'bg-blue-600 border-blue-600 text-white'
-                        : 'bg-slate-50 dark:bg-[#1a2538] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {sec} giây
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              <button
-                type="button"
-                onClick={onOpenSheetsModal}
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-white text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>{sheetsConfig.spreadsheetId ? 'Cấu Hình Google Sheets' : 'Kết Nối Google Sheets'}</span>
-              </button>
-
-              {sheetsConfig.spreadsheetId && (
-                <button
-                  type="button"
-                  onClick={handleManualPush}
-                  disabled={isSyncingNow}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingNow ? 'animate-spin' : ''}`} />
-                  <span>{isSyncingNow ? 'Đang xuất...' : 'Đẩy Lên Sheets Ngay'}</span>
-                </button>
-              )}
-
-              {onSeedSampleData && (
-                <button
-                  type="button"
-                  onClick={onSeedSampleData}
-                  className="px-4 py-2 bg-indigo-50 dark:bg-indigo-600/20 hover:bg-indigo-100 dark:hover:bg-indigo-600/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/40 text-xs font-bold rounded-lg cursor-pointer"
-                >
-                  Nạp Dữ Liệu Mẫu
-                </button>
-              )}
-            </div>
-          </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <GoogleSheetsPanel
+            user={firebaseUser}
+            config={sheetsConfig}
+            systemSettings={systemSettings}
+            hasExistingWorkshopData={hasExistingWorkshopData}
+            userAccountsCount={userAccounts.length}
+            isAdmin={isManager}
+            canSyncSheets={isManager || currentUser.permissions.canSyncSheets}
+            onUpdateConfig={onUpdateSheetsConfig}
+            onSeedSampleData={onSeedSampleData}
+          />
 
           <form
             onSubmit={handleSaveWorkshopSettings}
             className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs"
           >
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 flex items-center justify-center text-blue-600 dark:text-blue-400">
-                <Building2 className="w-5 h-5" />
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 flex items-center justify-center text-blue-600 dark:text-blue-400">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Thông Số Xưởng Dịch Vụ
+                  </h3>
+                  {!isManager && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Chỉ Quản Lý Xưởng được phép chỉnh sửa thông số này.
+                    </p>
+                  )}
+                </div>
               </div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Thông Số Xưởng Dịch Vụ
-              </h3>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                  Tên Xưởng Dịch Vụ
+                  Tên Xưởng Dịch Vụ <span className="text-red-500">*</span>
                 </label>
                 <input
                   type="text"
+                  required
+                  disabled={!isManager || isSavingWorkshop}
                   value={workshopName}
                   onChange={(e) => setWorkshopName(e.target.value)}
-                  className={inputClass}
+                  className={`${inputClass} disabled:opacity-60`}
                 />
               </div>
               <div>
@@ -1569,9 +1501,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={!isManager || isSavingWorkshop}
                   value={branchName}
                   onChange={(e) => setBranchName(e.target.value)}
-                  className={inputClass}
+                  className={`${inputClass} disabled:opacity-60`}
                 />
               </div>
               <div>
@@ -1580,9 +1513,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={!isManager || isSavingWorkshop}
                   value={hotline}
                   onChange={(e) => setHotline(e.target.value)}
-                  className={`${inputClass} font-mono`}
+                  className={`${inputClass} font-mono disabled:opacity-60`}
                 />
               </div>
               <div>
@@ -1591,21 +1525,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={!isManager || isSavingWorkshop}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  className={inputClass}
+                  className={`${inputClass} disabled:opacity-60`}
                 />
               </div>
             </div>
 
-            <div className="pt-2">
-              <button
-                type="submit"
-                className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs cursor-pointer"
-              >
-                Lưu Thông Số Xưởng
-              </button>
-            </div>
+            {isManager && (
+              <div className="pt-2">
+                <button
+                  type="submit"
+                  disabled={isSavingWorkshop}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg shadow-xs cursor-pointer disabled:cursor-not-allowed transition-colors"
+                >
+                  {isSavingWorkshop ? 'Đang lưu...' : 'Lưu Thông Số Xưởng'}
+                </button>
+              </div>
+            )}
           </form>
         </div>
       )}

@@ -55,6 +55,7 @@ const CANCEL_REASON_PRESETS = [
 interface AppointmentModalProps {
   isOpen: boolean;
   appointment: Partial<Appointment> | null;
+  isDeletedExternally?: boolean;
   existingAppointments?: Appointment[];
   receptionEntries?: ReceptionEntry[];
   advisors: ServiceAdvisor[];
@@ -65,6 +66,7 @@ interface AppointmentModalProps {
   editMode?: 'full' | 'status_only' | 'read_only';
   isAdmin?: boolean;
   canDelete?: boolean;
+  canQuickConfirm?: boolean;
   forcePendingConfirmOnCreate?: boolean;
   currentStaffName?: string;
   defaultAdvisorName?: string;
@@ -77,6 +79,7 @@ interface AppointmentModalProps {
 export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   isOpen,
   appointment,
+  isDeletedExternally = false,
   existingAppointments = [],
   receptionEntries = [],
   advisors,
@@ -87,6 +90,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   editMode = 'full',
   isAdmin = false,
   canDelete = false,
+  canQuickConfirm = false,
   forcePendingConfirmOnCreate = false,
   currentStaffName,
   defaultAdvisorName,
@@ -106,6 +110,10 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const isStatusOnly = isEditing && !isReadOnly && editMode === 'status_only';
   const isGeneralFieldLocked = isReadOnly || isStatusOnly;
   const isTimeFieldLocked = isGeneralFieldLocked;
+  const canConfirmThisAppointment =
+    isEditing &&
+    existingStatus === 'Chờ Xác Nhận' &&
+    (canQuickConfirm || !isGeneralFieldLocked);
   const todayStr = getLocalDateString(now);
 
   const [licensePlate, setLicensePlate] = useState('');
@@ -114,9 +122,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const [customerName, setCustomerName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [bookingStaff, setBookingStaff] = useState('Nguyễn Văn Toàn');
-  const [status, setStatus] = useState<AppointmentStatus>(
-    forcePendingConfirmOnCreate ? 'Chờ Xác Nhận' : 'Đã Xác Nhận'
-  );
+  const [status, setStatus] = useState<AppointmentStatus>('Chờ Xác Nhận');
   const [priority, setPriority] = useState<PriorityLevel>('Thường');
   const [location, setLocation] = useState('Vũng Tàu');
   const [appointmentDate, setAppointmentDate] = useState(selectedDate);
@@ -127,6 +133,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   const [cancelReason, setCancelReason] = useState('');
   const [showCancelPanel, setShowCancelPanel] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [savingAppointmentId, setSavingAppointmentId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const getStatusColorDot = (st: AppointmentStatus) => {
@@ -176,15 +183,20 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   ];
 
   const lastInitializedSessionRef = useRef<string | null>(null);
+  const [openedUpdatedAt, setOpenedUpdatedAt] = useState<string | null>(null);
+  const [forceReloadTick, setForceReloadTick] = useState(0);
 
   useEffect(() => {
     if (!isOpen) {
       lastInitializedSessionRef.current = null;
+      setOpenedUpdatedAt(null);
+      setIsSaving(false);
+      setSavingAppointmentId(null);
       return;
     }
 
     const sessionKey = appointment?.id
-      ? `edit:${appointment.id}`
+      ? `edit:${appointment.id}:${forceReloadTick}`
       : `new:${selectedDate}:${defaultTimeSlot}:${defaultBayId || ''}`;
 
     // Never wipe user input if this exact modal session is already open
@@ -192,6 +204,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       return;
     }
     lastInitializedSessionRef.current = sessionKey;
+    setOpenedUpdatedAt(appointment?.updatedAt || null);
 
     const firstAdvisorName = advisors[0]?.name || 'Cố Vấn Dịch Vụ';
     const preferredAdvisorName =
@@ -209,7 +222,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       setCustomerName(appointment.customerName || '');
       setPhoneNumber(appointment.phoneNumber || '');
       setBookingStaff(appointment.bookingStaff || appointment.advisorName || firstAdvisorName);
-      setStatus((appointment.status as AppointmentStatus) || 'Đã Xác Nhận');
+      setStatus((appointment.status as AppointmentStatus) || 'Chờ Xác Nhận');
       setPriority(appointment.priority || 'Thường');
       setLocation(appointment.location || 'Vũng Tàu');
       setAppointmentDate(appointment.appointmentDate || selectedDate);
@@ -225,7 +238,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       setCustomerName('');
       setPhoneNumber('');
       setBookingStaff(currentStaffName || preferredAdvisorName);
-      setStatus(forcePendingConfirmOnCreate ? 'Chờ Xác Nhận' : 'Đã Xác Nhận');
+      setStatus('Chờ Xác Nhận');
       setPriority('Thường');
       setLocation('Vũng Tàu');
       setAppointmentDate(selectedDate);
@@ -237,6 +250,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     }
     setShowCancelPanel(false);
     setIsSaving(false);
+    setSavingAppointmentId(null);
     setError(null);
   }, [
     appointment,
@@ -248,14 +262,26 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     forcePendingConfirmOnCreate,
     currentStaffName,
     defaultAdvisorName,
+    forceReloadTick,
   ]);
+
+  const hasConcurrentRemoteEdit = Boolean(
+    isEditing &&
+      !isSaving &&
+      !isDeletedExternally &&
+      openedUpdatedAt !== null &&
+      appointment?.updatedAt &&
+      appointment.updatedAt !== openedUpdatedAt
+  );
+
+  const effectiveSelfId = appointment?.id || savingAppointmentId;
 
   // Layer 1A: Map every 30-min slot on (appointmentDate, bayId) to occupying appointment
   const occupiedSlotMap = useMemo(() => {
     const map: Record<string, Appointment> = {};
-    if (!isOpen) return map;
+    if (!isOpen || isSaving) return map;
     for (const apt of existingAppointments) {
-      if (apt.id === appointment?.id) continue;
+      if (effectiveSelfId && apt.id === effectiveSelfId) continue;
       if (apt.status === 'Đã Hủy') continue;
       if (apt.appointmentDate !== appointmentDate || apt.bayId !== bayId) continue;
       const startMin = timeToMinutes(apt.appointmentTime);
@@ -269,7 +295,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       }
     }
     return map;
-  }, [isOpen, existingAppointments, appointment?.id, appointmentDate, bayId]);
+  }, [isOpen, isSaving, existingAppointments, effectiveSelfId, appointmentDate, bayId]);
 
   // Layer 1B: Evaluate Bay+Time conflict for ANY duration (always active when editable & not cancelling)
   const findBayConflictForDuration = (
@@ -278,13 +304,14 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     targetBayId: string,
     mins: number
   ): Appointment | null => {
+    if (isSaving) return null;
     const startMin = timeToMinutes(timeStr);
     if (startMin < 0) return null;
     const endMin = startMin + (mins || 30);
 
     return (
       existingAppointments.find((apt) => {
-        if (apt.id === appointment?.id) return false;
+        if (effectiveSelfId && apt.id === effectiveSelfId) return false;
         if (apt.status === 'Đã Hủy') return false;
         if (apt.appointmentDate !== dateStr) return false;
         if (apt.bayId !== targetBayId) return false;
@@ -297,14 +324,15 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   };
 
   const conflictingAppointment = useMemo(() => {
-    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    if (!isOpen || isSaving || isGeneralFieldLocked || status === 'Đã Hủy') return null;
     return findBayConflictForDuration(appointmentDate, appointmentTime, bayId, durationMinutes);
   }, [
     isOpen,
+    isSaving,
     isGeneralFieldLocked,
     status,
     existingAppointments,
-    appointment?.id,
+    effectiveSelfId,
     appointmentDate,
     appointmentTime,
     durationMinutes,
@@ -312,36 +340,37 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   ]);
 
   const isShiftOverflow = useMemo(() => {
-    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return false;
+    if (!isOpen || isSaving || isGeneralFieldLocked || status === 'Đã Hủy') return false;
     return doesDurationOverflowShift(appointmentTime, durationMinutes);
-  }, [isOpen, isGeneralFieldLocked, status, appointmentTime, durationMinutes]);
+  }, [isOpen, isSaving, isGeneralFieldLocked, status, appointmentTime, durationMinutes]);
 
   // Layer 2 (Option 1 STRICT): Single active appointment per normalized license plate across all dates
   const normalizedTypedPlate = normalizePlateKey(licensePlate);
 
   const activePlateConflict = useMemo(() => {
-    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    if (!isOpen || isSaving || isGeneralFieldLocked || status === 'Đã Hủy') return null;
     if (normalizedTypedPlate.length < 3) return null;
     return (
       existingAppointments.find((apt) => {
-        if (apt.id === appointment?.id) return false;
+        if (effectiveSelfId && apt.id === effectiveSelfId) return false;
         if (!isActiveAppointmentRecord(apt, todayStr)) return false;
         return normalizePlateKey(apt.licensePlate) === normalizedTypedPlate;
       }) || null
     );
   }, [
     isOpen,
+    isSaving,
     isGeneralFieldLocked,
     status,
     normalizedTypedPlate,
     existingAppointments,
-    appointment?.id,
+    effectiveSelfId,
     todayStr,
   ]);
 
   // Informational alert: vehicle currently active in Reception/Advisor workshop today
   const inWorkshopConflict = useMemo(() => {
-    if (!isOpen || isGeneralFieldLocked || status === 'Đã Hủy') return null;
+    if (!isOpen || isSaving || isGeneralFieldLocked || status === 'Đã Hủy') return null;
     if (normalizedTypedPlate.length < 3 || appointmentDate !== todayStr) return null;
     return (
       receptionEntries.find(
@@ -352,6 +381,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     );
   }, [
     isOpen,
+    isSaving,
     isGeneralFieldLocked,
     status,
     normalizedTypedPlate,
@@ -362,16 +392,19 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
 
   // Auto-suggest returning customer info when typing a known plate on new appointment
   const returningCustomerMatch = useMemo(() => {
-    if (!isOpen || isEditing || activePlateConflict || normalizedTypedPlate.length < 4) return null;
+    if (!isOpen || isSaving || isEditing || activePlateConflict || normalizedTypedPlate.length < 4) return null;
     const matches = existingAppointments
-      .filter((apt) => normalizePlateKey(apt.licensePlate) === normalizedTypedPlate)
+      .filter((apt) => {
+        if (effectiveSelfId && apt.id === effectiveSelfId) return false;
+        return normalizePlateKey(apt.licensePlate) === normalizedTypedPlate;
+      })
       .sort((a, b) =>
         `${b.appointmentDate} ${b.appointmentTime}`.localeCompare(
           `${a.appointmentDate} ${a.appointmentTime}`
         )
       );
     return matches[0] || null;
-  }, [isOpen, isEditing, activePlateConflict, normalizedTypedPlate, existingAppointments]);
+  }, [isOpen, isSaving, isEditing, activePlateConflict, normalizedTypedPlate, existingAppointments, effectiveSelfId]);
 
   const allowedStatusOptions = useMemo<AppointmentStatus[]>(() => {
     if (isCreateStatusLocked) return ['Chờ Xác Nhận'];
@@ -383,8 +416,9 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
       }
       return base;
     }
+    if (!isEditing) return ['Chờ Xác Nhận', 'Đã Xác Nhận'];
     return ['Chờ Xác Nhận', 'Đã Xác Nhận', 'Đã Hủy'];
-  }, [isCreateStatusLocked, isAdmin, isStatusOnly, existingStatus]);
+  }, [isCreateStatusLocked, isAdmin, isStatusOnly, existingStatus, isEditing]);
 
   if (!isOpen) return null;
 
@@ -432,7 +466,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
     const selectedAdvisor = advisors.find((a) => a.name === advisorName);
 
     return {
-      id: appointment?.id || `apt-${Date.now()}`,
+      id: appointment?.id || `apt-${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       licensePlate: licensePlate.toUpperCase().trim(),
       advisorName,
       advisorAvatar:
@@ -465,15 +499,16 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   };
 
   const persistAppointment = async (payload: Appointment) => {
+    setSavingAppointmentId(payload.id);
     setIsSaving(true);
     setError(null);
     try {
       await onSave(payload);
       onClose();
     } catch (err: any) {
-      setError(err?.message || 'Không thể lưu lịch hẹn. Vui lòng kiểm tra lại thông tin.');
-    } finally {
+      setSavingAppointmentId(null);
       setIsSaving(false);
+      setError(err?.message || 'Không thể lưu lịch hẹn. Vui lòng kiểm tra lại thông tin.');
     }
   };
 
@@ -524,8 +559,8 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
   };
 
   const handleQuickConfirm = async () => {
-    if (isReadOnly || isSaving || !isEditing) return;
-    if (conflictingAppointment || isShiftOverflow || activePlateConflict) {
+    if (!canConfirmThisAppointment || isSaving || !isEditing) return;
+    if (!isGeneralFieldLocked && (conflictingAppointment || isShiftOverflow || activePlateConflict)) {
       setError('Lịch hẹn hiện có xung đột khoang hoặc biển số — vui lòng kiểm tra trước khi xác nhận.');
       return;
     }
@@ -564,7 +599,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isEditing && !isGeneralFieldLocked && status === 'Chờ Xác Nhận' && (
+            {canConfirmThisAppointment && status === 'Chờ Xác Nhận' && (
               <button
                 type="button"
                 disabled={isSaving || hasBlockingConflict}
@@ -587,6 +622,33 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
 
         {/* Modal Body Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+          {isDeletedExternally && (
+            <div className="p-3 bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 rounded-lg text-red-700 dark:text-red-200 text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>Lịch hẹn này vừa bị xóa bởi nhân viên khác. Vui lòng đóng cửa sổ.</span>
+            </div>
+          )}
+
+          {hasConcurrentRemoteEdit && (
+            <div className="p-3 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 rounded-lg text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>
+                  Lịch hẹn này vừa được cập nhật bởi{' '}
+                  <strong>{appointment?.updatedByName || 'đồng nghiệp'}</strong> (Trạng thái hiện tại:{' '}
+                  <strong>{appointment?.status}</strong>).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setForceReloadTick((n) => n + 1)}
+                className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] transition-colors cursor-pointer shrink-0"
+              >
+                Tải lại mới nhất
+              </button>
+            </div>
+          )}
+
           {isLockedAfterCheckIn && (
             <div className="p-3 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 rounded-lg text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
               <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -599,7 +661,11 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
           {isReadOnly && !isLockedAfterCheckIn && (
             <div className="p-3 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-300 text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span>Chế độ chỉ xem.</span>
+              <span>
+                {canConfirmThisAppointment
+                  ? 'Chế độ chỉ xem thông tin — bạn có thể bấm nút "Xác Nhận Hẹn" ở góc trên để chuyển sang Đã Xác Nhận.'
+                  : 'Chế độ chỉ xem.'}
+              </span>
             </div>
           )}
 

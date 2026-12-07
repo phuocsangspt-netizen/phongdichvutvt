@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -29,14 +29,16 @@ import { SERVICE_BAYS, SERVICE_TYPE_OPTIONS } from '../data/mockData';
 import { getLocalDateString } from '../utils/timeSlots';
 import { normalizePlateKey } from '../services/firestoreService';
 import { ThemeMode } from '../hooks/useTheme';
+import { useLiveClock } from '../hooks/useWorkshopRuntime';
 
 interface ReportsTabProps {
   appointments: Appointment[];
   receptionEntries: ReceptionEntry[];
   advisors: ServiceAdvisor[];
-  now: Date;
+  now?: Date;
   theme: ThemeMode;
   workshopName: string;
+  onDateRangeChange?: (range: { startDate: string; endDate: string }) => void;
 }
 
 type DatePreset = 'today' | 'week' | 'month' | 'custom';
@@ -143,16 +145,24 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   appointments,
   receptionEntries,
   advisors,
-  now,
+  now: nowProp,
   theme,
   workshopName,
+  onDateRangeChange,
 }) => {
+  const liveNow = useLiveClock(60000);
+  const now = nowProp ?? liveNow;
   const [preset, setPreset] = useState<DatePreset>('month');
   const initialRange = useMemo(() => getDateRangeForPreset('month', now), []);
   const [startDate, setStartDate] = useState<string>(initialRange.start);
   const [endDate, setEndDate] = useState<string>(initialRange.end);
   const [advisorFilter, setAdvisorFilter] = useState<string>('all');
   const [serviceFilter, setServiceFilter] = useState<string>('all');
+
+  useEffect(() => {
+    if (!onDateRangeChange || !startDate || !endDate || startDate > endDate) return;
+    onDateRangeChange({ startDate, endDate });
+  }, [startDate, endDate, onDateRangeChange]);
 
   const handleSelectPreset = (nextPreset: DatePreset) => {
     setPreset(nextPreset);

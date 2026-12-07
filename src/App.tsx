@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } from 'react';
 import { User } from 'firebase/auth';
-import { CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, X, WifiOff, Wifi, RefreshCw } from 'lucide-react';
 import {
   AccessRequest,
   AdvisorPickupRequest,
@@ -21,6 +21,7 @@ import {
 import {
   subscribeAuthState,
   signInWithGoogleApp,
+  getAccessToken,
   logout,
 } from './services/firebaseAuth';
 import {
@@ -43,6 +44,7 @@ import {
   AppointmentConflictError,
   normalizePlateKey,
   syncAppointmentStatusFromWorkflow,
+  syncAppointmentByIdFromWorkflow,
   deleteAppointmentFromFirestore,
   saveReceptionToFirestore,
   transferReceptionToAdvisorAtomic,
@@ -53,14 +55,17 @@ import {
   requestVehiclePickup,
   cancelVehiclePickupRequest,
   saveWorkshopSettingsToFirestore,
-  bulkImportToFirestore,
+  fetchBackupSnapshotFromFirestore,
   seedSampleWorkshopDataIfEmpty,
 } from './services/firestoreService';
+import { exportAllToGoogleSheets } from './services/googleSheets';
 import {
-  exportAllToGoogleSheets,
-  importAllFromGoogleSheets,
-} from './services/googleSheets';
-import { getLocalDateString, getNextAvailableSlot, isSlotInPast } from './utils/timeSlots';
+  addDaysToDateString,
+  addMonthsToDateString,
+  getLocalDateString,
+  getNextAvailableSlot,
+  isSlotInPast,
+} from './utils/timeSlots';
 import { AuthGate } from './components/AuthGate';
 import { Header, AppointmentViewMode } from './components/Header';
 import { TimelineGrid } from './components/TimelineGrid';
@@ -69,17 +74,42 @@ import { MonthCalendarView } from './components/MonthCalendarView';
 import { TableView } from './components/TableView';
 import { ReceptionTab } from './components/ReceptionTab';
 import { AdvisorTab } from './components/AdvisorTab';
-import { ReportsTab } from './components/ReportsTab';
-import { SettingsTab } from './components/SettingsTab';
 import { AppointmentModal } from './components/AppointmentModal';
-import { GoogleSheetsModal } from './components/GoogleSheetsModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { useTheme } from './hooks/useTheme';
+import { useMidnightRollover, useNetworkStatus } from './hooks/useWorkshopRuntime';
+
+// Lazy-load secondary & chart-heavy modules to keep initial load fast on workshop tablets/TVs
+const ReceptionTvBoard = React.lazy(() =>
+  import('./components/ReceptionTvBoard').then((m) => ({ default: m.ReceptionTvBoard }))
+);
+const ReportsTab = React.lazy(() =>
+  import('./components/ReportsTab').then((m) => ({ default: m.ReportsTab }))
+);
+const SettingsTab = React.lazy(() =>
+  import('./components/SettingsTab').then((m) => ({ default: m.SettingsTab }))
+);
 
 type MainTab = 'dat_hen' | 'le_tan' | 'co_van' | 'bao_cao' | 'cai_dat';
 
+const TAB_LABELS: Record<MainTab, string> = {
+  dat_hen: 'Đặt Hẹn',
+  le_tan: 'Lễ Tân Tiếp Nhận',
+  co_van: 'Cố Vấn Dịch Vụ',
+  bao_cao: 'Báo Cáo KPI',
+  cai_dat: 'Cài Đặt Hệ Thống',
+};
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="w-full py-16 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+    <div className="w-7 h-7 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+    <span className="text-xs font-medium">Đang tải phân hệ...</span>
+  </div>
+);
+
 const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
-  workshopName: 'Hãng Xe Auto Service',
-  branchName: 'Chi nhánh Vũng Tàu',
+  workshopName: 'Toyota Vũng Tàu',
+  branchName: 'Phòng dịch vụ',
   phoneNumber: '0903123456',
   address: 'Vũng Tàu',
   autoSyncInterval: 15,
@@ -93,9 +123,11 @@ const DEFAULT_SHEETS_CONFIG: GoogleSheetsConfig = {
   sheetTitle: 'CSDL Xưởng Dịch Vụ Ô Tô',
   lastSyncedAt: null,
   isAutoSyncEnabled: false,
-  syncIntervalSeconds: 15,
+  syncIntervalSeconds: 900,
   syncStatus: 'idle',
 };
+
+const SHEETS_AUTO_BACKUP_LOCK_KEY = 'tvt_sheets_auto_backup_ts';
 
 function getDefaultTabForUser(user: UserAccount): MainTab {
   if (user.role === 'le_tan' && user.permissions.canAccessLeTan) return 'le_tan';
@@ -120,13 +152,10 @@ function isTabAllowed(tab: MainTab, user: UserAccount): boolean {
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
+  const { isOnline, justReconnected } = useNetworkStatus();
 
-  // Live clock updated every 30 seconds for real-time slot locking & live indicator line
-  const [now, setNow] = useState<Date>(() => new Date());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 30000);
-    return () => clearInterval(timer);
-  }, []);
+  // Snapshot clock for AppointmentModal only (avoids re-rendering App & open forms every 30s)
+  const [modalNow, setModalNow] = useState<Date>(() => new Date());
 
   // Auth & Staff RBAC state
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -148,8 +177,24 @@ export default function App() {
   const [sheetsConfig, setSheetsConfig] = useState<GoogleSheetsConfig>(DEFAULT_SHEETS_CONFIG);
 
   // Navigation & UI filters
+  const [isStandaloneTvTab] = useState<boolean>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('view') === 'tv_tiep_nhan';
+    } catch {
+      return false;
+    }
+  });
+  const [isTvMode, setIsTvMode] = useState<boolean>(isStandaloneTvTab);
   const [selectedDate, setSelectedDate] = useState<string>(() => getLocalDateString(new Date()));
   const [modalDefaultDate, setModalDefaultDate] = useState<string>(() => getLocalDateString(new Date()));
+
+  // Auto-advance selectedDate across midnight (00:00) if user is currently viewing "today"
+  const handleMidnightRollover = useCallback((newToday: string, previousToday: string) => {
+    setSelectedDate((prev) => (prev === previousToday ? newToday : prev));
+    setModalDefaultDate((prev) => (prev === previousToday ? newToday : prev));
+  }, []);
+  useMidnightRollover(handleMidnightRollover);
+
   const [activeMainTab, setActiveMainTab] = useState<MainTab>('dat_hen');
   const [hasInitializedTab, setHasInitializedTab] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<AppointmentViewMode>('day');
@@ -158,9 +203,27 @@ export default function App() {
   const [selectedStatusFilter, setSelectedStatusFilter] = useState('');
   const [selectedServiceTypeFilter, setSelectedServiceTypeFilter] = useState('');
 
-  // Modals
+  // Modals & Reports scoped date range (prevents unbounded all-time Firestore reads)
   const [isAppointmentModalOpen, setIsAppointmentModalOpen] = useState(false);
-  const [isSheetsModalOpen, setIsSheetsModalOpen] = useState(false);
+  const [reportsDateRange, setReportsDateRange] = useState<{ startDate: string; endDate: string }>(
+    () => {
+      const now = new Date();
+      const first = new Date(now.getFullYear(), now.getMonth(), 1);
+      const last = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      return {
+        startDate: getLocalDateString(first),
+        endDate: getLocalDateString(last),
+      };
+    }
+  );
+  const handleReportsDateRangeChange = useCallback(
+    (next: { startDate: string; endDate: string }) => {
+      setReportsDateRange((prev) =>
+        prev.startDate === next.startDate && prev.endDate === next.endDate ? prev : next
+      );
+    },
+    []
+  );
   const [editingAppointment, setEditingAppointment] = useState<Partial<Appointment> | null>(null);
   const [defaultSlot, setDefaultSlot] = useState<string>('14:00');
   const [defaultBayId, setDefaultBayId] = useState<string>('bay_bd_1');
@@ -168,6 +231,29 @@ export default function App() {
   // Inline toast notifications (never use window.alert)
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  // Real-time listener error recovery & anti-double-submit guard
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [subscriptionEpoch, setSubscriptionEpoch] = useState<number>(0);
+  const inFlightActionsRef = useRef<Set<string>>(new Set());
+
+  const runExclusiveAction = useCallback(async <T,>(
+    key: string,
+    fn: () => Promise<T>
+  ): Promise<T | undefined> => {
+    if (inFlightActionsRef.current.has(key)) return undefined;
+    inFlightActionsRef.current.add(key);
+    try {
+      return await fn();
+    } finally {
+      inFlightActionsRef.current.delete(key);
+    }
+  }, []);
+
+  const handleReconnectListeners = useCallback(() => {
+    setSyncError(null);
+    setSubscriptionEpoch((n) => n + 1);
+  }, []);
 
   const showToast = useCallback((type: 'success' | 'error', text: string) => {
     setToast({ type, text });
@@ -283,18 +369,59 @@ export default function App() {
         staffProfile?.permissions.canAccessCoVan ||
         staffProfile?.permissions.canAccessReports
     );
+  const isEffectiveTvMode =
+    isTvMode &&
+    Boolean(
+      staffProfile && (staffProfile.role === 'quan_ly' || staffProfile.permissions.canAccessLeTan)
+    );
 
+  // Scoped date windows for 100 vehicles/day scale (zero unbounded all-time subscriptions)
+  const selectedMonthKey = selectedDate.slice(0, 7);
+  const isReportsView = activeMainTab === 'bao_cao';
+  const appointmentDateWindow = useMemo(() => {
+    const todayStr = getLocalDateString(new Date());
+    if (isReportsView) {
+      return {
+        startDate: reportsDateRange.startDate,
+        endDate: reportsDateRange.endDate,
+      };
+    }
+    // Lean month-anchored operational window (~2.2 months instead of 5 months -> >55% fewer reads & RAM)
+    const todayMonthStart = `${todayStr.slice(0, 7)}-01`;
+    const selectedMonthStart = `${selectedMonthKey}-01`;
+    const minAnchor = selectedMonthStart < todayMonthStart ? selectedMonthStart : todayMonthStart;
+    const maxAnchor = selectedMonthStart > todayMonthStart ? selectedMonthStart : todayMonthStart;
+    return {
+      startDate: addDaysToDateString(minAnchor, -7),
+      endDate: addMonthsToDateString(maxAnchor, 2),
+    };
+  }, [isReportsView, reportsDateRange.startDate, reportsDateRange.endDate, selectedMonthKey]);
+
+  const receptionSubscriptionOptions = useMemo(() => {
+    if (isEffectiveTvMode) {
+      return { onlyWaiting: true } as const;
+    }
+    if (isReportsView) {
+      return {
+        startDate: reportsDateRange.startDate,
+        endDate: reportsDateRange.endDate,
+      };
+    }
+    // Operational live mode: all active in-shop cars (even multi-day Đồng Sơn) + 250 most recent records
+    return {
+      includeAllActive: true,
+      recentLimit: 250,
+    };
+  }, [isEffectiveTvMode, isReportsView, reportsDateRange.startDate, reportsDateRange.endDate]);
+
+  // 2A. Core reference & admin subscriptions (skipped in lightweight TV Display Mode)
   useEffect(() => {
     if (!isApprovedActiveStaff) return;
 
     const unsubscribers: Array<() => void> = [];
-
-    if (canReadOperational) {
-      unsubscribers.push(subscribeAppointments(setAppointments));
-      unsubscribers.push(subscribeReceptionEntries(setReceptionEntries));
-    }
-    unsubscribers.push(subscribeAdvisors(setFirestoreAdvisors));
-    unsubscribers.push(subscribeAdvisorRequests(setAdvisorRequests));
+    const onCoreError = () => {
+      setSyncError('Kết nối đồng bộ cấu hình tạm gián đoạn. Vui lòng thử kết nối lại.');
+    };
 
     unsubscribers.push(
       subscribeWorkshopSettings((remote) => {
@@ -311,86 +438,181 @@ export default function App() {
             Object.entries(remote.sheetsConfig).filter(([, v]) => v !== undefined)
           ),
         }));
-      })
+      }, onCoreError)
     );
 
-    if (isAdmin) {
-      unsubscribers.push(subscribeAllStaff(setUserAccounts));
-      unsubscribers.push(subscribeAllAccessRequests(setAccessRequests));
-      unsubscribers.push(subscribeAuditLogs(setAuditLogs));
+    if (!isEffectiveTvMode) {
+      unsubscribers.push(subscribeAdvisors(setFirestoreAdvisors));
+      unsubscribers.push(subscribeAdvisorRequests(setAdvisorRequests, onCoreError));
+
+      if (isAdmin) {
+        unsubscribers.push(subscribeAllStaff(setUserAccounts));
+        unsubscribers.push(subscribeAllAccessRequests(setAccessRequests));
+      }
     }
 
     return () => {
       unsubscribers.forEach((unsub) => unsub());
     };
-  }, [isApprovedActiveStaff, isAdmin, canReadOperational]);
+  }, [isApprovedActiveStaff, isAdmin, isEffectiveTvMode, subscriptionEpoch]);
+
+  // 2A-2. Lazy-subscribe Audit Logs ONLY when Manager opens Settings tab (avoids 600+ live pushes/day)
+  useEffect(() => {
+    if (!isAdmin || isEffectiveTvMode || activeMainTab !== 'cai_dat') return;
+    return subscribeAuditLogs(setAuditLogs);
+  }, [isAdmin, isEffectiveTvMode, activeMainTab, subscriptionEpoch]);
+
+  // 2B. Operational appointments & reception subscriptions (optimized by TV mode & date window)
+  useEffect(() => {
+    if (!isApprovedActiveStaff || !canReadOperational) return;
+
+    const unsubscribers: Array<() => void> = [];
+    const onOperationalError = () => {
+      setSyncError('Không thể đồng bộ dữ liệu thời gian thực từ máy chủ. Bấm "Thử kết nối lại" để khôi phục.');
+    };
+
+    if (isEffectiveTvMode) {
+      // Lightweight TV Display Mode: only subscribe to vehicles currently waiting for reception
+      unsubscribers.push(
+        subscribeReceptionEntries(
+          (entries) => {
+            setSyncError(null);
+            setReceptionEntries(entries);
+          },
+          onOperationalError,
+          { onlyWaiting: true }
+        )
+      );
+    } else {
+      unsubscribers.push(
+        subscribeAppointments(
+          (list) => {
+            setSyncError(null);
+            setAppointments(list);
+          },
+          onOperationalError,
+          appointmentDateWindow
+        )
+      );
+      unsubscribers.push(
+        subscribeReceptionEntries(
+          (entries) => {
+            setSyncError(null);
+            setReceptionEntries(entries);
+          },
+          onOperationalError,
+          receptionSubscriptionOptions
+        )
+      );
+    }
+
+    return () => {
+      unsubscribers.forEach((unsub) => unsub());
+    };
+  }, [
+    isApprovedActiveStaff,
+    canReadOperational,
+    isEffectiveTvMode,
+    appointmentDateWindow,
+    receptionSubscriptionOptions,
+    subscriptionEpoch,
+  ]);
 
   // =========================================================================
-  // 3. Google Sheets Sync Engine (Optional backup/export for authorized staff)
+  // 3. Google Sheets 1-Way Auto-Backup Engine (Never overwrites live Firestore)
   // =========================================================================
   const isSyncingRef = useRef(false);
+  const latestSystemSettingsRef = useRef(systemSettings);
+  latestSystemSettingsRef.current = systemSettings;
 
-  const performRealtimePull = useCallback(async () => {
+  const performAutoBackupPush = useCallback(async () => {
     if (
       !staffProfile ||
       !staffProfile.isActive ||
-      !staffProfile.permissions.canSyncSheets ||
+      (staffProfile.role !== 'quan_ly' && !staffProfile.permissions.canSyncSheets) ||
       !sheetsConfig.spreadsheetId ||
       !sheetsConfig.isAutoSyncEnabled ||
-      isSyncingRef.current
+      isSyncingRef.current ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
     ) {
       return;
+    }
+
+    // Only auto-backup when user already granted an active in-memory Sheets token
+    const token = await getAccessToken();
+    if (!token) return;
+
+    // Cross-tab cooldown guard so multiple open tabs on the same workstation never duplicate pushes
+    const safeIntervalSec = Math.max(300, sheetsConfig.syncIntervalSeconds || 900);
+    const minIntervalMs = safeIntervalSec * 1000;
+    const nowMs = Date.now();
+    try {
+      const lastLock = Number(window.localStorage.getItem(SHEETS_AUTO_BACKUP_LOCK_KEY) || '0');
+      if (nowMs - lastLock < minIntervalMs * 0.85) return;
+      window.localStorage.setItem(SHEETS_AUTO_BACKUP_LOCK_KEY, String(nowMs));
+    } catch {
+      // Ignore storage errors in restricted iframes
     }
 
     try {
       isSyncingRef.current = true;
       setSheetsConfig((prev) => ({ ...prev, syncStatus: 'syncing' }));
 
-      const imported = await importAllFromGoogleSheets(sheetsConfig.spreadsheetId);
-      await bulkImportToFirestore(
-        {
-          appointments: imported.appointments,
-          receptionEntries: imported.receptionEntries,
-          userAccounts: staffProfile.role === 'quan_ly' ? imported.userAccounts : undefined,
-        },
-        staffProfile
+      // Fetch a complete 90-day snapshot directly from Firestore so auto-backup never truncates to the 250-row UI slice
+      const snapshot = await fetchBackupSnapshotFromFirestore(
+        '90d',
+        staffProfile.role === 'quan_ly'
       );
+      await exportAllToGoogleSheets(sheetsConfig.spreadsheetId, {
+        appointments: snapshot.appointments,
+        receptionEntries: snapshot.receptionEntries,
+        userAccounts: snapshot.userAccounts,
+        settings: latestSystemSettingsRef.current,
+        scopeLabel: snapshot.scopeLabel,
+        autoBackupMinutes: Math.round(safeIntervalSec / 60),
+      });
 
       const nowTime = new Date().toLocaleTimeString('vi-VN');
       setSheetsConfig((prev) => ({
         ...prev,
         syncStatus: 'success',
-        lastSyncedAt: `${nowTime} (Tự động)`,
+        lastSyncedAt: `${nowTime} (Sao lưu tự động)`,
         syncErrorMessage: null,
       }));
     } catch (err: any) {
-      console.warn('Real-time Sheets sync notice:', err?.message || err);
+      console.warn('Auto Sheets backup notice:', err?.message || err);
       setSheetsConfig((prev) => ({ ...prev, syncStatus: 'idle' }));
     } finally {
       isSyncingRef.current = false;
     }
-  }, [staffProfile, sheetsConfig.spreadsheetId, sheetsConfig.isAutoSyncEnabled]);
+  }, [
+    staffProfile,
+    sheetsConfig.spreadsheetId,
+    sheetsConfig.isAutoSyncEnabled,
+    sheetsConfig.syncIntervalSeconds,
+  ]);
 
   useEffect(() => {
     if (
-      !staffProfile?.permissions.canSyncSheets ||
+      !staffProfile ||
+      (staffProfile.role !== 'quan_ly' && !staffProfile.permissions.canSyncSheets) ||
       !sheetsConfig.spreadsheetId ||
       !sheetsConfig.isAutoSyncEnabled
     ) {
       return;
     }
 
-    const intervalMs = Math.max(10, sheetsConfig.syncIntervalSeconds || 15) * 1000;
-    const timer = setInterval(() => {
-      performRealtimePull();
+    const intervalMs = Math.max(300, sheetsConfig.syncIntervalSeconds || 900) * 1000;
+    const timer = window.setInterval(() => {
+      void performAutoBackupPush();
     }, intervalMs);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [
-    staffProfile?.permissions.canSyncSheets,
+    staffProfile,
     sheetsConfig.spreadsheetId,
     sheetsConfig.isAutoSyncEnabled,
     sheetsConfig.syncIntervalSeconds,
-    performRealtimePull,
+    performAutoBackupPush,
   ]);
 
   const handleUpdateSheetsConfig = useCallback(
@@ -404,41 +626,6 @@ export default function App() {
     },
     [staffProfile, systemSettings]
   );
-
-  const triggerFullPush = async () => {
-    if (!staffProfile) throw new Error('Chưa đăng nhập');
-    if (!sheetsConfig.spreadsheetId) throw new Error('Chưa liên kết file Google Sheets');
-    isSyncingRef.current = true;
-    setSheetsConfig((prev) => ({ ...prev, syncStatus: 'syncing' }));
-    try {
-      await exportAllToGoogleSheets(sheetsConfig.spreadsheetId, {
-        appointments,
-        receptionEntries,
-        userAccounts,
-        settings: systemSettings,
-      });
-      const nowStr =
-        new Date().toLocaleTimeString('vi-VN') + ' ' + new Date().toLocaleDateString('vi-VN');
-      const nextConfig: GoogleSheetsConfig = {
-        ...sheetsConfig,
-        syncStatus: 'success',
-        lastSyncedAt: nowStr,
-        syncErrorMessage: null,
-      };
-      setSheetsConfig(nextConfig);
-      await saveWorkshopSettingsToFirestore(systemSettings, nextConfig, staffProfile);
-      showToast('success', `Đã sao lưu toàn bộ dữ liệu lên Google Sheets lúc ${nowStr}.`);
-    } catch (err: any) {
-      setSheetsConfig((prev) => ({
-        ...prev,
-        syncStatus: 'error',
-        syncErrorMessage: err?.message || 'Lỗi đồng bộ',
-      }));
-      throw err;
-    } finally {
-      isSyncingRef.current = false;
-    }
-  };
 
   // =========================================================================
   // 4. Auth Gate Handlers
@@ -484,6 +671,62 @@ export default function App() {
     return base;
   }, [firestoreAdvisors, staffProfile]);
 
+  // Memoized derived lists & header badge counters (placed before early AuthGate return to obey Rules of Hooks)
+  const filteredAppointments = useMemo(() => {
+    const trimmedQuery = searchQuery.trim();
+    const q = trimmedQuery.toLowerCase();
+    const qPlate = trimmedQuery ? normalizePlateKey(trimmedQuery) : '';
+    const serviceFilterLower = selectedServiceTypeFilter.toLowerCase();
+
+    return appointments.filter((apt) => {
+      if (trimmedQuery) {
+        const matchPlate =
+          apt.licensePlate.toLowerCase().includes(q) ||
+          (qPlate.length >= 2 && normalizePlateKey(apt.licensePlate).includes(qPlate));
+        const matchCustomer = apt.customerName.toLowerCase().includes(q);
+        const matchPhone = apt.phoneNumber.includes(q);
+        const matchContent = apt.content.toLowerCase().includes(q);
+        if (!matchPlate && !matchCustomer && !matchPhone && !matchContent) return false;
+      }
+      if (selectedAdvisorFilter && apt.advisorName !== selectedAdvisorFilter) return false;
+      if (selectedStatusFilter && apt.status !== selectedStatusFilter) return false;
+      if (
+        serviceFilterLower &&
+        !apt.serviceTypes.some((t) => t.toLowerCase().includes(serviceFilterLower))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    appointments,
+    searchQuery,
+    selectedAdvisorFilter,
+    selectedStatusFilter,
+    selectedServiceTypeFilter,
+  ]);
+
+  const waitingCount = useMemo(
+    () => receptionEntries.filter((e) => e.status === 'Chờ Tiếp Nhận').length,
+    [receptionEntries]
+  );
+
+  const advisorReceivingCount = useMemo(() => {
+    if (!staffProfile) return 0;
+    return receptionEntries.filter((e) => {
+      const isReceiving =
+        e.status === 'Đang Tiếp Nhận' || e.status === 'Cố Vấn Đang Tiếp Nhận';
+      if (!isReceiving || !e.advisorName) return false;
+      if (staffProfile.role === 'co_van') return e.advisorName === staffProfile.fullName;
+      return true;
+    }).length;
+  }, [receptionEntries, staffProfile]);
+
+  const pendingRequestsCount = useMemo(
+    () => accessRequests.filter((r) => r.status === 'pending').length,
+    [accessRequests]
+  );
+
   // Show AuthGate until authenticated AND verified active in Firestore `/staff`
   if (!isApprovedActiveStaff || !staffProfile) {
     return (
@@ -516,39 +759,18 @@ export default function App() {
     setActiveMainTab(targetTab);
   };
 
-  const filteredAppointments = appointments.filter((apt) => {
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      const qPlate = normalizePlateKey(searchQuery);
-      const matchPlate =
-        apt.licensePlate.toLowerCase().includes(q) ||
-        (qPlate.length >= 2 && normalizePlateKey(apt.licensePlate).includes(qPlate));
-      const matchCustomer = apt.customerName.toLowerCase().includes(q);
-      const matchPhone = apt.phoneNumber.includes(q);
-      const matchContent = apt.content.toLowerCase().includes(q);
-      if (!matchPlate && !matchCustomer && !matchPhone && !matchContent) return false;
-    }
-    if (selectedAdvisorFilter && apt.advisorName !== selectedAdvisorFilter) return false;
-    if (selectedStatusFilter && apt.status !== selectedStatusFilter) return false;
-    if (
-      selectedServiceTypeFilter &&
-      !apt.serviceTypes.some(
-        (t) => t.toLowerCase().includes(selectedServiceTypeFilter.toLowerCase())
-      )
-    ) {
-      return false;
-    }
-    return true;
-  });
-
   const handleOpenNewModal = (bayId?: string, timeSlot?: string, explicitDate?: string) => {
-    if (!currentUser.permissions.canCreateAppointments && currentUser.role !== 'quan_ly') {
+    if (
+      !currentUser.permissions.canCreateAppointments &&
+      currentUser.role !== 'quan_ly' &&
+      currentUser.role !== 'co_van'
+    ) {
       showToast('error', 'Tài khoản của bạn không có quyền tạo mới lịch hẹn.');
       return;
     }
 
     const currentNow = new Date();
-    setNow(currentNow);
+    setModalNow(currentNow);
     const targetDate = explicitDate || selectedDate;
 
     if (timeSlot && isSlotInPast(targetDate, timeSlot, currentNow)) {
@@ -571,24 +793,36 @@ export default function App() {
   };
 
   const handleEditAppointment = (appointment: Appointment) => {
+    setModalNow(new Date());
     setEditingAppointment(appointment);
     setIsAppointmentModalOpen(true);
   };
 
+  // Live appointment mirror so an open edit modal always reflects real-time status locks & external updates
+  const liveEditingAppointment = editingAppointment?.id
+    ? appointments.find((a) => a.id === editingAppointment.id) ?? editingAppointment
+    : editingAppointment;
+  const isEditingAppointmentDeleted = Boolean(
+    isAppointmentModalOpen &&
+      editingAppointment?.id &&
+      !appointments.some((a) => a.id === editingAppointment.id)
+  );
+
   // Determine modal edit mode matching firestore.rules Tier 1/2/3 & Pre-Check-In Lock
   const getModalEditMode = (): 'full' | 'status_only' | 'read_only' => {
-    if (!editingAppointment?.id) return 'full';
+    if (!liveEditingAppointment?.id) return 'full';
+    if (isEditingAppointmentDeleted) return 'read_only';
     if (currentUser.role === 'quan_ly') return 'full';
 
     const isTerminal =
-      editingAppointment.status === 'Hoàn Thành' || editingAppointment.status === 'Đã Hủy';
+      liveEditingAppointment.status === 'Hoàn Thành' || liveEditingAppointment.status === 'Đã Hủy';
     if (isTerminal) return 'read_only';
 
     if (currentUser.permissions.canEditAppointments) {
       // Non-admin booking staff can only edit/reschedule/confirm/cancel pre-check-in appointments
       if (
-        editingAppointment.status === 'Chờ Xác Nhận' ||
-        editingAppointment.status === 'Đã Xác Nhận'
+        liveEditingAppointment.status === 'Chờ Xác Nhận' ||
+        liveEditingAppointment.status === 'Đã Xác Nhận'
       ) {
         return 'full';
       }
@@ -599,52 +833,79 @@ export default function App() {
   };
 
   const handleSaveAppointment = async (savedApt: Appointment) => {
-    const isNew = !appointments.some((a) => a.id === savedApt.id);
-    try {
-      await saveAppointmentToFirestore(savedApt, isNew, currentUser);
-      showToast(
-        'success',
-        isNew
-          ? `Đã lưu lịch hẹn xe ${savedApt.licensePlate} lên hệ thống.`
-          : savedApt.status === 'Đã Hủy'
-          ? `Đã hủy lịch hẹn xe ${savedApt.licensePlate}.`
-          : `Đã cập nhật lịch hẹn xe ${savedApt.licensePlate}.`
-      );
-    } catch (err: any) {
-      if (err instanceof AppointmentConflictError) {
-        showToast('error', err.message);
+    await runExclusiveAction(`save_apt_${savedApt.id}`, async () => {
+      const existingApt = appointments.find((a) => a.id === savedApt.id);
+      const isNew = !existingApt;
+      const wasCancelled = existingApt?.status === 'Đã Hủy';
+      const plateUnchanged =
+        !isNew &&
+        !wasCancelled &&
+        normalizePlateKey(existingApt.licensePlate) === normalizePlateKey(savedApt.licensePlate);
+      const scheduleUnchanged =
+        plateUnchanged &&
+        existingApt.appointmentDate === savedApt.appointmentDate &&
+        existingApt.appointmentTime === savedApt.appointmentTime &&
+        (existingApt.durationMinutes || 30) === (savedApt.durationMinutes || 30) &&
+        existingApt.bayId === savedApt.bayId;
+
+      try {
+        await saveAppointmentToFirestore(savedApt, isNew, currentUser, {
+          skipConflictCheck: scheduleUnchanged,
+          skipDuplicatePlateCheck: plateUnchanged,
+        });
+        showToast(
+          'success',
+          isNew
+            ? `Đã lưu lịch hẹn xe ${savedApt.licensePlate} lên hệ thống.`
+            : savedApt.status === 'Đã Hủy'
+            ? `Đã hủy lịch hẹn xe ${savedApt.licensePlate}.`
+            : `Đã cập nhật lịch hẹn xe ${savedApt.licensePlate}.`
+        );
+      } catch (err: any) {
+        if (err instanceof AppointmentConflictError) {
+          showToast('error', err.message);
+          throw err;
+        }
+        showToast('error', 'Không có quyền hoặc dữ liệu lịch hẹn không hợp lệ.');
+        console.error(err);
         throw err;
       }
-      showToast('error', 'Không có quyền hoặc dữ liệu lịch hẹn không hợp lệ.');
-      console.error(err);
-      throw err;
-    }
+    });
   };
 
+  const canConfirmAppointments =
+    currentUser.role === 'quan_ly' ||
+    currentUser.role === 'co_van' ||
+    currentUser.permissions.canEditAppointments ||
+    currentUser.permissions.canCreateAppointments;
+
   const handleQuickConfirmAppointment = async (apt: Appointment) => {
-    if (!currentUser.permissions.canEditAppointments && currentUser.role !== 'quan_ly') {
+    if (!canConfirmAppointments) {
       showToast('error', 'Tài khoản của bạn không có quyền xác nhận lịch hẹn.');
       return;
     }
-    try {
-      await saveAppointmentToFirestore(
-        {
-          ...apt,
-          status: 'Đã Xác Nhận',
-          cardColor: 'purple',
-        },
-        false,
-        currentUser
-      );
-      showToast('success', `Đã xác nhận lịch hẹn xe ${apt.licensePlate}.`);
-    } catch (err: any) {
-      if (err instanceof AppointmentConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Không thể xác nhận lịch hẹn này.');
+    await runExclusiveAction(`confirm_apt_${apt.id}`, async () => {
+      try {
+        await saveAppointmentToFirestore(
+          {
+            ...apt,
+            status: 'Đã Xác Nhận',
+            cardColor: 'purple',
+          },
+          false,
+          currentUser,
+          { skipConflictCheck: true }
+        );
+        showToast('success', `Đã xác nhận lịch hẹn xe ${apt.licensePlate}.`);
+      } catch (err: any) {
+        if (err instanceof AppointmentConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Không thể xác nhận lịch hẹn này.');
+        }
+        console.error(err);
       }
-      console.error(err);
-    }
+    });
   };
 
   const handleDeleteAppointment = async (id: string) => {
@@ -652,15 +913,17 @@ export default function App() {
       showToast('error', 'Tài khoản của bạn không có quyền xóa lịch hẹn.');
       return;
     }
-    const target = appointments.find((a) => a.id === id);
-    try {
-      await deleteAppointmentFromFirestore(id, target?.licensePlate || id, currentUser);
-      setIsAppointmentModalOpen(false);
-      showToast('success', `Đã xóa lịch hẹn xe ${target?.licensePlate || ''}.`);
-    } catch (err: any) {
-      showToast('error', 'Không thể xóa lịch hẹn này.');
-      console.error(err);
-    }
+    await runExclusiveAction(`delete_apt_${id}`, async () => {
+      const target = appointments.find((a) => a.id === id);
+      try {
+        await deleteAppointmentFromFirestore(id, target?.licensePlate || id, currentUser);
+        setIsAppointmentModalOpen(false);
+        showToast('success', `Đã xóa lịch hẹn xe ${target?.licensePlate || ''}.`);
+      } catch (err: any) {
+        showToast('error', 'Không thể xóa lịch hẹn này.');
+        console.error(err);
+      }
+    });
   };
 
   const syncLinkedAppointments = async (
@@ -668,17 +931,33 @@ export default function App() {
     nextStatus: 'Chờ Tiếp Nhận' | 'Đang Làm' | 'Hoàn Thành'
   ) => {
     if (!entry.hasAppointment) return;
-    const normalizedPlate = entry.licensePlate.replace(/[\s.-]/g, '').toLowerCase();
+    const normalizedPlate = normalizePlateKey(entry.licensePlate);
     const matchingApts = appointments.filter((a) => {
       if (a.status === 'Hoàn Thành' || a.status === 'Đã Hủy') return false;
       if (entry.appointmentId && a.id === entry.appointmentId) return true;
       return (
         a.appointmentDate === entry.checkInDate &&
-        a.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === normalizedPlate
+        normalizePlateKey(a.licensePlate) === normalizedPlate
       );
     });
+
+    const syncedIds = new Set<string>();
+    const tasks: Array<Promise<unknown>> = [];
+
     for (const apt of matchingApts) {
-      await syncAppointmentStatusFromWorkflow(apt, nextStatus, currentUser).catch(() => {});
+      syncedIds.add(apt.id);
+      if (apt.status !== nextStatus) {
+        tasks.push(syncAppointmentStatusFromWorkflow(apt, nextStatus, currentUser));
+      }
+    }
+
+    // Fallback when linked appointment lies outside the currently subscribed UI date window
+    if (entry.appointmentId && !syncedIds.has(entry.appointmentId)) {
+      tasks.push(syncAppointmentByIdFromWorkflow(entry.appointmentId, nextStatus, currentUser));
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
   };
 
@@ -687,61 +966,71 @@ export default function App() {
       showToast('error', 'Tài khoản của bạn không có quyền tiếp nhận xe vào xưởng.');
       throw new Error('PERMISSION_DENIED');
     }
-    try {
-      await saveReceptionToFirestore(entry, true, currentUser);
+    await runExclusiveAction(`add_rec_${normalizePlateKey(entry.licensePlate) || entry.id}`, async () => {
+      try {
+        await saveReceptionToFirestore(entry, true, currentUser);
 
-      const isDirectTransfer =
-        entry.status === 'Đang Tiếp Nhận' && Boolean(entry.advisorName?.trim());
+        const isDirectTransfer =
+          entry.status === 'Đang Tiếp Nhận' && Boolean(entry.advisorName?.trim());
 
-      if (isDirectTransfer) {
-        // Direct handoff -> Appointment becomes 'Đang Làm' (Amber) and clear matching pickup request
-        await syncLinkedAppointments(entry, 'Đang Làm');
-        const matchingReq = advisorRequests.find((r) => r.advisorName === entry.advisorName);
-        if (matchingReq) {
-          await cancelVehiclePickupRequest(matchingReq.id).catch(() => {});
+        if (isDirectTransfer) {
+          // Direct handoff -> Appointment becomes 'Đang Làm' (Amber) and clear matching pickup request in parallel
+          const matchingReq = advisorRequests.find((r) => r.advisorName === entry.advisorName);
+          await Promise.allSettled([
+            syncLinkedAppointments(entry, 'Đang Làm'),
+            matchingReq ? cancelVehiclePickupRequest(matchingReq.id) : Promise.resolve(),
+          ]);
+          showToast(
+            'success',
+            `Đã nhập và chuyển thẳng xe ${entry.licensePlate} sang Cố Vấn ${entry.advisorName}!`
+          );
+        } else {
+          // Queue check-in -> Appointment becomes 'Chờ Tiếp Nhận' (Blue)
+          await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
+          showToast(
+            'success',
+            `Đã đưa xe ${entry.licensePlate} vào danh sách Chờ Tiếp Nhận.`
+          );
         }
-        showToast(
-          'success',
-          `Đã nhập và chuyển thẳng xe ${entry.licensePlate} sang Cố Vấn ${entry.advisorName}!`
-        );
-      } else {
-        // Queue check-in -> Appointment becomes 'Chờ Tiếp Nhận' (Blue)
-        await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
-        showToast(
-          'success',
-          `Đã đưa xe ${entry.licensePlate} vào danh sách Chờ Tiếp Nhận.`
-        );
+      } catch (err: any) {
+        if (err instanceof ReceptionConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Lỗi khi lưu lượt tiếp nhận xe.');
+        }
+        console.error(err);
+        throw err;
       }
-    } catch (err: any) {
-      if (err instanceof ReceptionConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Lỗi khi lưu lượt tiếp nhận xe.');
-      }
-      console.error(err);
-      throw err;
-    }
+    });
   };
 
   const handleUpdateReceptionEntry = async (updated: ReceptionEntry) => {
-    try {
-      await saveReceptionToFirestore(updated, false, currentUser);
+    await runExclusiveAction(`update_rec_${updated.id}`, async () => {
+      const existingEntry = receptionEntries.find((e) => e.id === updated.id);
+      const plateUnchanged =
+        Boolean(existingEntry) &&
+        normalizePlateKey(existingEntry!.licensePlate) === normalizePlateKey(updated.licensePlate);
+      try {
+        await saveReceptionToFirestore(updated, false, currentUser, {
+          skipDuplicateCheck: plateUnchanged,
+        });
 
-      // Stage 4 Reverse Sync: Advisor clicked 'Giao Xe' / 'Hoàn Thành' -> Appointment becomes 'Hoàn Thành' (Green)
-      if (updated.status === 'Đã Giao Xe' || updated.status === 'Hoàn Thành') {
-        await syncLinkedAppointments(updated, 'Hoàn Thành');
-      }
+        // Stage 4 Reverse Sync: Advisor clicked 'Giao Xe' / 'Hoàn Thành' -> Appointment becomes 'Hoàn Thành' (Green)
+        if (updated.status === 'Đã Giao Xe' || updated.status === 'Hoàn Thành') {
+          await syncLinkedAppointments(updated, 'Hoàn Thành');
+        }
 
-      showToast('success', `Đã cập nhật thông tin xe ${updated.licensePlate} (${updated.status}).`);
-    } catch (err: any) {
-      if (err instanceof ReceptionConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Bạn không có quyền cập nhật lượt tiếp nhận của xe này.');
+        showToast('success', `Đã cập nhật thông tin xe ${updated.licensePlate} (${updated.status}).`);
+      } catch (err: any) {
+        if (err instanceof ReceptionConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Bạn không có quyền cập nhật lượt tiếp nhận của xe này.');
+        }
+        console.error(err);
+        throw err;
       }
-      console.error(err);
-      throw err;
-    }
+    });
   };
 
   const handleTransferToAdvisor = async (
@@ -753,50 +1042,53 @@ export default function App() {
       showToast('error', 'Tài khoản của bạn không có quyền chuyển xe sang Cố Vấn.');
       return;
     }
-    try {
-      const updatedEntry = await transferReceptionToAdvisorAtomic(
-        entry,
-        targetAdvisorName,
-        currentUser
-      );
+    await runExclusiveAction(`transfer_rec_${entry.id}`, async () => {
+      try {
+        const updatedEntry = await transferReceptionToAdvisorAtomic(
+          entry,
+          targetAdvisorName,
+          currentUser
+        );
 
-      if (requestIdToClear) {
-        await cancelVehiclePickupRequest(requestIdToClear).catch(() => {});
+        // Run pickup-request cleanup & Stage 3 linked appointment sync in parallel
+        await Promise.allSettled([
+          requestIdToClear ? cancelVehiclePickupRequest(requestIdToClear) : Promise.resolve(),
+          syncLinkedAppointments(updatedEntry, 'Đang Làm'),
+        ]);
+
+        showToast(
+          'success',
+          `Đã chuyển xe ${entry.licensePlate} sang Cố Vấn ${targetAdvisorName}!`
+        );
+      } catch (err: any) {
+        if (err instanceof ReceptionConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Không thể chuyển xe sang Cố Vấn. Vui lòng thử lại.');
+        }
+        console.error(err);
       }
-
-      // Stage 3 Reverse Sync: Transferred to Advisor -> Appointment becomes 'Đang Làm' (Amber)
-      await syncLinkedAppointments(updatedEntry, 'Đang Làm');
-
-      showToast(
-        'success',
-        `Đã chuyển xe ${entry.licensePlate} sang Cố Vấn ${targetAdvisorName}!`
-      );
-    } catch (err: any) {
-      if (err instanceof ReceptionConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Không thể chuyển xe sang Cố Vấn. Vui lòng thử lại.');
-      }
-      console.error(err);
-    }
+    });
   };
 
   const handleReturnToWaitingQueue = async (entry: ReceptionEntry) => {
-    try {
-      await returnVehicleToWaitingQueue(entry, currentUser);
-      await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
-      showToast(
-        'success',
-        `Đã trả xe ${entry.licensePlate} về hàng chờ Lễ Tân.`
-      );
-    } catch (err: any) {
-      if (err instanceof ReceptionConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Không thể trả xe về hàng chờ. Vui lòng thử lại.');
+    await runExclusiveAction(`return_rec_${entry.id}`, async () => {
+      try {
+        await returnVehicleToWaitingQueue(entry, currentUser);
+        await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
+        showToast(
+          'success',
+          `Đã trả xe ${entry.licensePlate} về hàng chờ Lễ Tân.`
+        );
+      } catch (err: any) {
+        if (err instanceof ReceptionConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Không thể trả xe về hàng chờ. Vui lòng thử lại.');
+        }
+        console.error(err);
       }
-      console.error(err);
-    }
+    });
   };
 
   const handleRecallFromAdvisor = async (entry: ReceptionEntry) => {
@@ -804,38 +1096,44 @@ export default function App() {
       showToast('error', 'Tài khoản của bạn không có quyền thu hồi xe.');
       return;
     }
-    try {
-      await recallReceptionToWaitingAtomic(entry, currentUser);
-      await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
-      showToast('success', `Đã thu hồi xe ${entry.licensePlate} về hàng chờ Lễ Tân.`);
-    } catch (err: any) {
-      if (err instanceof ReceptionConflictError) {
-        showToast('error', err.message);
-      } else {
-        showToast('error', 'Không thể thu hồi xe về hàng chờ.');
+    await runExclusiveAction(`recall_rec_${entry.id}`, async () => {
+      try {
+        await recallReceptionToWaitingAtomic(entry, currentUser);
+        await syncLinkedAppointments(entry, 'Chờ Tiếp Nhận');
+        showToast('success', `Đã thu hồi xe ${entry.licensePlate} về hàng chờ Lễ Tân.`);
+      } catch (err: any) {
+        if (err instanceof ReceptionConflictError) {
+          showToast('error', err.message);
+        } else {
+          showToast('error', 'Không thể thu hồi xe về hàng chờ.');
+        }
+        console.error(err);
       }
-      console.error(err);
-    }
+    });
   };
 
   const handleRequestPickup = async (note?: string) => {
-    try {
-      await requestVehiclePickup(currentUser, note);
-      showToast('success', 'Đã gửi yêu cầu nhận xe tới Bộ phận Lễ Tân!');
-    } catch (err: any) {
-      showToast('error', 'Không thể gửi yêu cầu nhận xe.');
-      console.error(err);
-    }
+    await runExclusiveAction(`pickup_req_${currentUser.id}`, async () => {
+      try {
+        await requestVehiclePickup(currentUser, note);
+        showToast('success', 'Đã gửi yêu cầu nhận xe tới Bộ phận Lễ Tân!');
+      } catch (err: any) {
+        showToast('error', 'Không thể gửi yêu cầu nhận xe.');
+        console.error(err);
+      }
+    });
   };
 
   const handleCancelPickupRequest = async (requestId: string) => {
-    try {
-      await cancelVehiclePickupRequest(requestId);
-      showToast('success', 'Đã hủy yêu cầu nhận xe.');
-    } catch (err: any) {
-      showToast('error', 'Không thể hủy yêu cầu nhận xe.');
-      console.error(err);
-    }
+    await runExclusiveAction(`cancel_pickup_${requestId}`, async () => {
+      try {
+        await cancelVehiclePickupRequest(requestId);
+        showToast('success', 'Đã hủy yêu cầu nhận xe.');
+      } catch (err: any) {
+        showToast('error', 'Không thể hủy yêu cầu nhận xe.');
+        console.error(err);
+      }
+    });
   };
 
   const handleDeleteReceptionEntry = async (id: string) => {
@@ -843,14 +1141,16 @@ export default function App() {
       showToast('error', 'Tài khoản của bạn không có quyền xóa lượt tiếp nhận.');
       return;
     }
-    const target = receptionEntries.find((e) => e.id === id);
-    try {
-      await deleteReceptionFromFirestore(id, target?.licensePlate || id, currentUser);
-      showToast('success', `Đã xóa lượt tiếp nhận xe ${target?.licensePlate || ''}.`);
-    } catch (err: any) {
-      showToast('error', 'Không thể xóa lượt tiếp nhận.');
-      console.error(err);
-    }
+    await runExclusiveAction(`delete_rec_${id}`, async () => {
+      const target = receptionEntries.find((e) => e.id === id);
+      try {
+        await deleteReceptionFromFirestore(id, target?.licensePlate || id, currentUser);
+        showToast('success', `Đã xóa lượt tiếp nhận xe ${target?.licensePlate || ''}.`);
+      } catch (err: any) {
+        showToast('error', 'Không thể xóa lượt tiếp nhận.');
+        console.error(err);
+      }
+    });
   };
 
   // Manager Staff & Settings handlers
@@ -887,39 +1187,80 @@ export default function App() {
     }
   };
 
-  const handleAllDataImported = async (data: {
-    appointments: Appointment[];
-    receptionEntries: ReceptionEntry[];
-    userAccounts: UserAccount[];
-  }) => {
+  const handleExitTvMode = () => {
+    setIsTvMode(false);
     try {
-      await bulkImportToFirestore(
-        {
-          appointments: data.appointments,
-          receptionEntries: data.receptionEntries,
-          userAccounts: currentUser.role === 'quan_ly' ? data.userAccounts : undefined,
-        },
-        currentUser
-      );
-      showToast('success', 'Đã đồng bộ dữ liệu từ Google Sheets vào Firestore.');
-    } catch (err: any) {
-      showToast('error', 'Không thể nạp dữ liệu từ Google Sheets vào Firestore.');
-      console.error(err);
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('view')) {
+        url.searchParams.delete('view');
+        window.history.replaceState({}, '', url.pathname + url.search);
+      }
+    } catch {
+      // ignore
     }
   };
 
-  const waitingCount = receptionEntries.filter((e) => e.status === 'Chờ Tiếp Nhận').length;
-  const advisorReceivingCount = receptionEntries.filter((e) => {
-    const isReceiving =
-      e.status === 'Đang Tiếp Nhận' || e.status === 'Cố Vấn Đang Tiếp Nhận';
-    if (!isReceiving || !e.advisorName) return false;
-    if (currentUser.role === 'co_van') return e.advisorName === currentUser.fullName;
-    return true;
-  }).length;
-  const pendingRequestsCount = accessRequests.filter((r) => r.status === 'pending').length;
+  const networkBanner = !isOnline ? (
+    <div
+      role="status"
+      aria-live="assertive"
+      className="w-full bg-red-600 text-white px-4 py-2 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 shadow-sm z-50"
+    >
+      <WifiOff className="w-4 h-4 shrink-0" />
+      <span>Mất kết nối mạng — Thay đổi sẽ tự động đồng bộ lại khi có kết nối Internet.</span>
+    </div>
+  ) : justReconnected ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="w-full bg-emerald-600 text-white px-4 py-2 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 shadow-sm z-50"
+    >
+      <Wifi className="w-4 h-4 shrink-0" />
+      <span>Đã khôi phục kết nối mạng — Hệ thống đang tự động đồng bộ dữ liệu mới nhất.</span>
+    </div>
+  ) : syncError ? (
+    <div
+      role="alert"
+      className="w-full bg-amber-600 text-white px-4 py-2 text-xs sm:text-sm font-medium flex items-center justify-center gap-3 shadow-sm z-50 flex-wrap"
+    >
+      <div className="flex items-center gap-2">
+        <AlertCircle className="w-4 h-4 shrink-0" />
+        <span>{syncError}</span>
+      </div>
+      <button
+        type="button"
+        onClick={handleReconnectListeners}
+        className="px-2.5 py-1 rounded-md bg-white/20 hover:bg-white/30 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+      >
+        <RefreshCw className="w-3.5 h-3.5" />
+        <span>Thử kết nối lại</span>
+      </button>
+    </div>
+  ) : null;
+
+  if (isEffectiveTvMode) {
+    return (
+      <div className="min-h-screen flex flex-col">
+        {networkBanner}
+        <div className="flex-1">
+          <ErrorBoundary sectionName="Màn Hình TV Tiếp Nhận" onReset={handleReconnectListeners}>
+            <Suspense fallback={<TabLoadingFallback />}>
+              <ReceptionTvBoard
+                receptionEntries={receptionEntries}
+                systemSettings={systemSettings}
+                isStandaloneTab={isStandaloneTvTab}
+                onExitTvMode={handleExitTvMode}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#09090B] text-[#18181B] dark:text-[#F4F4F5] flex flex-col font-sans transition-colors duration-200">
+      {networkBanner}
       {/* Top Header with Authenticated Employee Badge, Sign Out & Role-Gated Navigation */}
       <Header
         user={firebaseUser}
@@ -978,160 +1319,169 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content Area based on Active Tab */}
+      {/* Main Content Area based on Active Tab (isolated per tab with ErrorBoundary + Suspense) */}
       <main className="flex-1 w-full px-3 sm:px-4 py-4 space-y-5">
-        {activeMainTab === 'le_tan' && currentUser.permissions.canAccessLeTan && (
-          <ReceptionTab
-            currentDate={selectedDate}
-            appointments={appointments}
-            receptionEntries={receptionEntries}
-            advisors={activeAdvisors}
-            advisorRequests={advisorRequests}
-            currentUser={currentUser}
-            now={now}
-            onAddReceptionEntry={handleAddReceptionEntry}
-            onUpdateReceptionEntry={handleUpdateReceptionEntry}
-            onTransferToAdvisor={handleTransferToAdvisor}
-            onRecallFromAdvisor={handleRecallFromAdvisor}
-            onDeleteReceptionEntry={handleDeleteReceptionEntry}
-          />
-        )}
+        <ErrorBoundary
+          key={activeMainTab}
+          sectionName={TAB_LABELS[activeMainTab]}
+          onReset={handleReconnectListeners}
+        >
+          <Suspense fallback={<TabLoadingFallback />}>
+            {activeMainTab === 'le_tan' && currentUser.permissions.canAccessLeTan && (
+              <ReceptionTab
+                currentDate={selectedDate}
+                appointments={appointments}
+                receptionEntries={receptionEntries}
+                advisors={activeAdvisors}
+                advisorRequests={advisorRequests}
+                currentUser={currentUser}
+                onAddReceptionEntry={handleAddReceptionEntry}
+                onUpdateReceptionEntry={handleUpdateReceptionEntry}
+                onTransferToAdvisor={handleTransferToAdvisor}
+                onRecallFromAdvisor={handleRecallFromAdvisor}
+                onDeleteReceptionEntry={handleDeleteReceptionEntry}
+                onOpenTvMode={() => setIsTvMode(true)}
+              />
+            )}
 
-        {activeMainTab === 'dat_hen' &&
-          currentUser.permissions.canAccessDatHen &&
-          (viewMode === 'day' ? (
-            <TimelineGrid
-              currentDate={selectedDate}
-              appointments={filteredAppointments}
-              canCreate={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canCreateAppointments
-              }
-              onDateChange={setSelectedDate}
-              onSelectSlot={(bayId, timeSlot) => handleOpenNewModal(bayId, timeSlot)}
-              onEditAppointment={handleEditAppointment}
-              now={now}
-            />
-          ) : viewMode === 'week' ? (
-            <WeekCalendarView
-              currentDate={selectedDate}
-              appointments={filteredAppointments}
-              canCreate={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canCreateAppointments
-              }
-              canQuickConfirm={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canEditAppointments
-              }
-              now={now}
-              onDateChange={setSelectedDate}
-              onSelectDayTimeline={(dateStr) => {
-                setSelectedDate(dateStr);
-                setViewMode('day');
-              }}
-              onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
-              onEditAppointment={handleEditAppointment}
-              onQuickConfirm={handleQuickConfirmAppointment}
-            />
-          ) : viewMode === 'month' ? (
-            <MonthCalendarView
-              currentDate={selectedDate}
-              appointments={filteredAppointments}
-              canCreate={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canCreateAppointments
-              }
-              now={now}
-              onDateChange={setSelectedDate}
-              onSelectDayTimeline={(dateStr) => {
-                setSelectedDate(dateStr);
-                setViewMode('day');
-              }}
-              onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
-              onEditAppointment={handleEditAppointment}
-            />
-          ) : (
-            <TableView
-              appointments={filteredAppointments}
-              selectedDate={selectedDate}
-              searchQuery={searchQuery}
-              canCreate={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canCreateAppointments
-              }
-              canQuickConfirm={
-                currentUser.role === 'quan_ly' || currentUser.permissions.canEditAppointments
-              }
-              onEditAppointment={handleEditAppointment}
-              onOpenNewModal={() => handleOpenNewModal()}
-              onQuickConfirm={handleQuickConfirmAppointment}
-            />
-          ))}
+            {activeMainTab === 'dat_hen' &&
+              currentUser.permissions.canAccessDatHen &&
+              (viewMode === 'day' ? (
+                <TimelineGrid
+                  currentDate={selectedDate}
+                  appointments={filteredAppointments}
+                  canCreate={
+                    currentUser.role === 'quan_ly' ||
+                    currentUser.role === 'co_van' ||
+                    currentUser.permissions.canCreateAppointments
+                  }
+                  onDateChange={setSelectedDate}
+                  onSelectSlot={(bayId, timeSlot) => handleOpenNewModal(bayId, timeSlot)}
+                  onEditAppointment={handleEditAppointment}
+                />
+              ) : viewMode === 'week' ? (
+                <WeekCalendarView
+                  currentDate={selectedDate}
+                  appointments={filteredAppointments}
+                  canCreate={
+                    currentUser.role === 'quan_ly' ||
+                    currentUser.role === 'co_van' ||
+                    currentUser.permissions.canCreateAppointments
+                  }
+                  canQuickConfirm={canConfirmAppointments}
+                  onDateChange={setSelectedDate}
+                  onSelectDayTimeline={(dateStr) => {
+                    setSelectedDate(dateStr);
+                    setViewMode('day');
+                  }}
+                  onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
+                  onEditAppointment={handleEditAppointment}
+                  onQuickConfirm={handleQuickConfirmAppointment}
+                />
+              ) : viewMode === 'month' ? (
+                <MonthCalendarView
+                  currentDate={selectedDate}
+                  appointments={filteredAppointments}
+                  canCreate={
+                    currentUser.role === 'quan_ly' ||
+                    currentUser.role === 'co_van' ||
+                    currentUser.permissions.canCreateAppointments
+                  }
+                  onDateChange={setSelectedDate}
+                  onSelectDayTimeline={(dateStr) => {
+                    setSelectedDate(dateStr);
+                    setViewMode('day');
+                  }}
+                  onCreateForDate={(dateStr) => handleOpenNewModal(undefined, undefined, dateStr)}
+                  onEditAppointment={handleEditAppointment}
+                />
+              ) : (
+                <TableView
+                  appointments={filteredAppointments}
+                  selectedDate={selectedDate}
+                  searchQuery={searchQuery}
+                  canCreate={
+                    currentUser.role === 'quan_ly' ||
+                    currentUser.role === 'co_van' ||
+                    currentUser.permissions.canCreateAppointments
+                  }
+                  canQuickConfirm={canConfirmAppointments}
+                  onEditAppointment={handleEditAppointment}
+                  onOpenNewModal={() => handleOpenNewModal()}
+                  onQuickConfirm={handleQuickConfirmAppointment}
+                />
+              ))}
 
-        {activeMainTab === 'co_van' && currentUser.permissions.canAccessCoVan && (
-          <AdvisorTab
-            currentDate={selectedDate}
-            appointments={appointments}
-            receptionEntries={receptionEntries}
-            advisors={activeAdvisors}
-            advisorRequests={advisorRequests}
-            currentUser={currentUser}
-            now={now}
-            onSelectAppointment={handleEditAppointment}
-            onUpdateReceptionStatus={handleUpdateReceptionEntry}
-            onReturnToWaitingQueue={handleReturnToWaitingQueue}
-            onRequestPickup={handleRequestPickup}
-            onCancelPickupRequest={handleCancelPickupRequest}
-          />
-        )}
+            {activeMainTab === 'co_van' && currentUser.permissions.canAccessCoVan && (
+              <AdvisorTab
+                currentDate={selectedDate}
+                appointments={appointments}
+                receptionEntries={receptionEntries}
+                advisors={activeAdvisors}
+                advisorRequests={advisorRequests}
+                currentUser={currentUser}
+                onSelectAppointment={handleEditAppointment}
+                onOpenNewAppointment={() => handleOpenNewModal()}
+                onUpdateReceptionStatus={handleUpdateReceptionEntry}
+                onReturnToWaitingQueue={handleReturnToWaitingQueue}
+                onRequestPickup={handleRequestPickup}
+                onCancelPickupRequest={handleCancelPickupRequest}
+              />
+            )}
 
-        {activeMainTab === 'bao_cao' &&
-          (currentUser.role === 'quan_ly' || currentUser.permissions.canAccessReports) && (
-            <ReportsTab
-              appointments={appointments}
-              receptionEntries={receptionEntries}
-              advisors={activeAdvisors}
-              now={now}
-              theme={theme}
-              workshopName={systemSettings.workshopName}
-            />
-          )}
+            {activeMainTab === 'bao_cao' &&
+              (currentUser.role === 'quan_ly' || currentUser.permissions.canAccessReports) && (
+                <ReportsTab
+                  appointments={appointments}
+                  receptionEntries={receptionEntries}
+                  advisors={activeAdvisors}
+                  theme={theme}
+                  workshopName={systemSettings.workshopName}
+                  onDateRangeChange={handleReportsDateRangeChange}
+                />
+              )}
 
-        {activeMainTab === 'cai_dat' && currentUser.permissions.canAccessSettings && (
-          <SettingsTab
-            currentUser={currentUser}
-            userAccounts={userAccounts}
-            accessRequests={accessRequests}
-            auditLogs={auditLogs}
-            sheetsConfig={sheetsConfig}
-            systemSettings={systemSettings}
-            onSaveStaffAccount={handleSaveStaffAccount}
-            onDeleteStaffAccount={handleDeleteStaffAccount}
-            onRejectAccessRequest={handleRejectAccessRequest}
-            onUpdateSheetsConfig={handleUpdateSheetsConfig}
-            onOpenSheetsModal={() => setIsSheetsModalOpen(true)}
-            onTriggerSyncNow={triggerFullPush}
-            onUpdateSystemSettings={handleUpdateSystemSettings}
-            onSeedSampleData={handleSeedSampleData}
-          />
-        )}
+            {activeMainTab === 'cai_dat' && currentUser.permissions.canAccessSettings && (
+              <SettingsTab
+                currentUser={currentUser}
+                firebaseUser={firebaseUser}
+                hasExistingWorkshopData={appointments.length > 0 || receptionEntries.length > 0}
+                userAccounts={userAccounts}
+                accessRequests={accessRequests}
+                auditLogs={auditLogs}
+                sheetsConfig={sheetsConfig}
+                systemSettings={systemSettings}
+                onSaveStaffAccount={handleSaveStaffAccount}
+                onDeleteStaffAccount={handleDeleteStaffAccount}
+                onRejectAccessRequest={handleRejectAccessRequest}
+                onUpdateSheetsConfig={handleUpdateSheetsConfig}
+                onUpdateSystemSettings={handleUpdateSystemSettings}
+                onSeedSampleData={handleSeedSampleData}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       {/* Appointment Modal (Create / Edit / Reschedule / Confirm / Cancel / Read-Only) */}
       <AppointmentModal
         isOpen={isAppointmentModalOpen}
-        appointment={editingAppointment}
+        appointment={liveEditingAppointment}
+        isDeletedExternally={isEditingAppointmentDeleted}
         existingAppointments={appointments}
         receptionEntries={receptionEntries}
         advisors={activeAdvisors}
         selectedDate={modalDefaultDate}
         defaultTimeSlot={defaultSlot}
         defaultBayId={defaultBayId}
-        now={now}
+        now={modalNow}
         editMode={getModalEditMode()}
         isAdmin={currentUser.role === 'quan_ly'}
         canDelete={
           currentUser.role === 'quan_ly' || currentUser.permissions.canDeleteAppointments
         }
-        forcePendingConfirmOnCreate={
-          currentUser.role !== 'quan_ly' && !currentUser.permissions.canEditAppointments
-        }
+        canQuickConfirm={canConfirmAppointments}
+        forcePendingConfirmOnCreate={false}
         currentStaffName={currentUser.fullName}
         defaultAdvisorName={
           currentUser.role === 'co_van' ? currentUser.fullName : undefined
@@ -1141,22 +1491,6 @@ export default function App() {
         onDelete={handleDeleteAppointment}
         onSwitchToAppointment={(existingApt) => setEditingAppointment(existingApt)}
       />
-
-      {/* Google Sheets Integration Modal */}
-      {currentUser.permissions.canSyncSheets && (
-        <GoogleSheetsModal
-          isOpen={isSheetsModalOpen}
-          user={firebaseUser}
-          config={sheetsConfig}
-          appointments={appointments}
-          receptionEntries={receptionEntries}
-          userAccounts={userAccounts}
-          onClose={() => setIsSheetsModalOpen(false)}
-          onUpdateConfig={handleUpdateSheetsConfig}
-          onDataImported={handleAllDataImported}
-          onTriggerRealtimePush={triggerFullPush}
-        />
-      )}
     </div>
   );
 }

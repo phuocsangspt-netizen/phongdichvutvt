@@ -24,7 +24,11 @@ import {
   AlertTriangle,
   Search,
   CheckCircle2,
+  CalendarPlus,
 } from 'lucide-react';
+import { getLocalDateString } from '../utils/timeSlots';
+import { useLiveClock } from '../hooks/useWorkshopRuntime';
+import { normalizePlateKey } from '../services/firestoreService';
 
 interface AdvisorTabProps {
   currentDate: string;
@@ -33,8 +37,9 @@ interface AdvisorTabProps {
   advisors: ServiceAdvisor[];
   advisorRequests: AdvisorPickupRequest[];
   currentUser: UserAccount;
-  now: Date;
+  now?: Date;
   onSelectAppointment: (appointment: Appointment) => void;
+  onOpenNewAppointment?: () => void;
   onUpdateReceptionStatus: (entry: ReceptionEntry) => Promise<void> | void;
   onReturnToWaitingQueue: (entry: ReceptionEntry) => Promise<void>;
   onRequestPickup: (note?: string) => Promise<void>;
@@ -68,13 +73,8 @@ const CUSTOMER_WAITING_OPTIONS = [
 
 const ADVISOR_STATUS_OPTIONS: ReceptionStatus[] = [
   'Đang Tiếp Nhận',
-  'Đã Tiếp Nhận',
-  'Đã Vào Khoang',
   'Đang Sửa Chữa',
-  'Chờ Rửa Xe',
   'Chờ Giao Xe',
-  'Đã Giao Xe',
-  'Hoàn Thành',
 ];
 
 const PRIORITY_OPTIONS = [
@@ -99,6 +99,54 @@ function isReceivingStatus(status: ReceptionEntry['status']): boolean {
 
 function isCompletedOrDeliveredStatus(status: ReceptionEntry['status']): boolean {
   return status === 'Đã Giao Xe' || status === 'Hoàn Thành';
+}
+
+function normalizeAdvisorStatus(status: ReceptionStatus): ReceptionStatus {
+  if (status === 'Đang Tiếp Nhận' || status === 'Cố Vấn Đang Tiếp Nhận') {
+    return 'Đang Tiếp Nhận';
+  }
+  if (
+    status === 'Đã Tiếp Nhận' ||
+    status === 'Đã Vào Khoang' ||
+    status === 'Đang Sửa Chữa'
+  ) {
+    return 'Đang Sửa Chữa';
+  }
+  if (status === 'Chờ Rửa Xe' || status === 'Chờ Giao Xe') {
+    return 'Chờ Giao Xe';
+  }
+  return status;
+}
+
+function getStatusBadgeClasses(status: ReceptionStatus): string {
+  const normalized = normalizeAdvisorStatus(status);
+  switch (normalized) {
+    case 'Đang Tiếp Nhận':
+      return 'bg-violet-200/80 dark:bg-violet-500/30 border-violet-400 dark:border-violet-400/60 text-violet-950 dark:text-violet-100';
+    case 'Đang Sửa Chữa':
+      return 'bg-amber-200/80 dark:bg-amber-500/30 border-amber-400 dark:border-amber-400/60 text-amber-950 dark:text-amber-100';
+    case 'Chờ Giao Xe':
+      return 'bg-emerald-200/80 dark:bg-emerald-500/30 border-emerald-400 dark:border-emerald-400/60 text-emerald-950 dark:text-emerald-100';
+    case 'Đã Giao Xe':
+    case 'Hoàn Thành':
+      return 'bg-sky-200/80 dark:bg-sky-500/30 border-sky-400 dark:border-sky-400/60 text-sky-950 dark:text-sky-100';
+    default:
+      return 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200';
+  }
+}
+
+function getStatusRowClasses(status: ReceptionStatus): string {
+  const normalized = normalizeAdvisorStatus(status);
+  switch (normalized) {
+    case 'Đang Tiếp Nhận':
+      return 'bg-violet-100 hover:bg-violet-200/75 dark:bg-violet-900/55 dark:hover:bg-violet-900/75 border-l-4 border-l-violet-600';
+    case 'Đang Sửa Chữa':
+      return 'bg-amber-100 hover:bg-amber-200/75 dark:bg-amber-900/50 dark:hover:bg-amber-900/70 border-l-4 border-l-amber-500';
+    case 'Chờ Giao Xe':
+      return 'bg-emerald-100 hover:bg-emerald-200/75 dark:bg-emerald-900/55 dark:hover:bg-emerald-900/75 border-l-4 border-l-emerald-600';
+    default:
+      return 'bg-white hover:bg-slate-50 dark:bg-[#111827] dark:hover:bg-slate-800/80 border-l-4 border-l-slate-300 dark:border-l-slate-700';
+  }
 }
 
 function formatDeliveryDisplay(val?: string): string {
@@ -177,12 +225,15 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
   advisors,
   advisorRequests,
   currentUser,
-  now,
+  now: nowProp,
+  onOpenNewAppointment,
   onUpdateReceptionStatus,
   onReturnToWaitingQueue,
   onRequestPickup,
   onCancelPickupRequest,
 }) => {
+  const liveNow = useLiveClock(30000);
+  const now = nowProp ?? liveNow;
   const isAdvisorRole = currentUser.role === 'co_van';
   const isManager = currentUser.role === 'quan_ly';
 
@@ -194,8 +245,24 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
 
   const [selectedEntry, setSelectedEntry] = useState<ReceptionEntry | null>(null);
   const [isUpdatingEntry, setIsUpdatingEntry] = useState(false);
+  const [quickUpdatingId, setQuickUpdatingId] = useState<string | null>(null);
   const [isReturning, setIsReturning] = useState(false);
   const [isServiceDropdownOpen, setIsServiceDropdownOpen] = useState(false);
+
+  // Live mirror of currently open detail modal so concurrent updates/recalls/deletions are detected immediately
+  const liveSelectedEntry = useMemo(
+    () => (selectedEntry ? receptionEntries.find((e) => e.id === selectedEntry.id) || null : null),
+    [selectedEntry, receptionEntries]
+  );
+  const isSelectedEntryDeleted = Boolean(selectedEntry && !liveSelectedEntry);
+  const isSelectedEntryChangedExternally = Boolean(
+    selectedEntry &&
+      liveSelectedEntry &&
+      ((liveSelectedEntry.updatedAt || '') !== (selectedEntry.updatedAt || '') ||
+        liveSelectedEntry.status !== selectedEntry.status ||
+        (liveSelectedEntry.advisorName || '') !== (selectedEntry.advisorName || ''))
+  );
+  const activeModalEntry = liveSelectedEntry || selectedEntry;
 
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [historyScope, setHistoryScope] = useState<'today' | 'all'>('today');
@@ -226,30 +293,30 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     [advisorRequests, currentUser.id, currentUser.fullName]
   );
 
+  const actualTodayStr = getLocalDateString(now);
+
   const waitingVehicles = useMemo(() => {
     const waiting = receptionEntries.filter(
       (entry) => entry.status === 'Chờ Tiếp Nhận'
     );
+    const getTargetAdvisor = (e: ReceptionEntry) =>
+      (e.advisorName || e.suggestedAdvisorName || '').trim();
 
     const scoped = isAdvisorRole
-      ? waiting.filter(
-          (e) =>
-            !e.advisorName ||
-            e.advisorName.trim() === '' ||
-            e.advisorName === currentUser.fullName
-        )
+      ? waiting.filter((e) => {
+          const targetAdv = getTargetAdvisor(e);
+          return !targetAdv || targetAdv === currentUser.fullName;
+        })
       : selectedAdvisor === 'all'
       ? waiting
-      : waiting.filter(
-          (e) =>
-            !e.advisorName ||
-            e.advisorName.trim() === '' ||
-            e.advisorName === selectedAdvisor
-        );
+      : waiting.filter((e) => {
+          const targetAdv = getTargetAdvisor(e);
+          return !targetAdv || targetAdv === selectedAdvisor;
+        });
 
     return [...scoped].sort((a, b) => {
-      const aAssigned = Boolean(a.advisorName && a.advisorName.trim());
-      const bAssigned = Boolean(b.advisorName && b.advisorName.trim());
+      const aAssigned = Boolean(getTargetAdvisor(a));
+      const bAssigned = Boolean(getTargetAdvisor(b));
       if (aAssigned && !bAssigned) return -1;
       if (!aAssigned && bAssigned) return 1;
       return (a.createdAt || a.checkInTime).localeCompare(
@@ -288,8 +355,16 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     });
   }, [receptionEntries, isAdvisorRole, currentUser.fullName, selectedAdvisor]);
 
-  const receivingCount = advisorVehicles.filter((v) => isReceivingStatus(v.status)).length;
-  const activeProgressCount = advisorVehicles.filter((v) => !isReceivingStatus(v.status)).length;
+  const { receivingCount, activeProgressCount } = useMemo(() => {
+    let receiving = 0;
+    for (const v of advisorVehicles) {
+      if (isReceivingStatus(v.status)) receiving++;
+    }
+    return {
+      receivingCount: receiving,
+      activeProgressCount: advisorVehicles.length - receiving,
+    };
+  }, [advisorVehicles]);
 
   const overdueKpiCount = useMemo(
     () =>
@@ -329,10 +404,10 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     () =>
       deliveredVehicles.filter(
         (e) =>
-          e.checkInDate === currentDate ||
-          (e.deliveredAt ? e.deliveredAt.slice(0, 10) === currentDate : false)
+          e.checkInDate === actualTodayStr ||
+          (e.deliveredAt ? e.deliveredAt.slice(0, 10) === actualTodayStr : false)
       ),
-    [deliveredVehicles, currentDate]
+    [deliveredVehicles, actualTodayStr]
   );
 
   const filteredHistoryVehicles = useMemo(() => {
@@ -357,7 +432,7 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
       currentUser.permissions.canUpdateVehicleStatus &&
       entry.advisorName === currentUser.fullName &&
       entry.status !== 'Chờ Tiếp Nhận' &&
-      entry.status !== 'Hoàn Thành'
+      !isCompletedOrDeliveredStatus(entry.status)
     ) {
       return true;
     }
@@ -379,15 +454,27 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     return false;
   };
 
+  // O(1) lookup index for linked appointments (avoids scanning thousands of appointments per row)
+  const appointmentLookup = useMemo(() => {
+    const byId = new Map<string, Appointment>();
+    const byPlate = new Map<string, Appointment>();
+    for (const apt of appointments) {
+      byId.set(apt.id, apt);
+      const key = normalizePlateKey(apt.licensePlate);
+      if (key && !byPlate.has(key)) {
+        byPlate.set(key, apt);
+      }
+    }
+    return { byId, byPlate };
+  }, [appointments]);
+
   const findLinkedAppointment = (entry: ReceptionEntry) => {
     if (entry.appointmentId) {
-      const byId = appointments.find((a) => a.id === entry.appointmentId);
+      const byId = appointmentLookup.byId.get(entry.appointmentId);
       if (byId) return byId;
     }
-    const norm = entry.licensePlate.replace(/[\s.-]/g, '').toLowerCase();
-    return appointments.find(
-      (a) => a.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === norm
-    );
+    const norm = normalizePlateKey(entry.licensePlate);
+    return norm ? appointmentLookup.byPlate.get(norm) : undefined;
   };
 
   const handleOpenDetail = (entry: ReceptionEntry) => {
@@ -404,9 +491,7 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     setFormDeliveryDate(entry.deliveryDate || '');
     setFormCarWash(entry.carWash || '');
     setFormCustomerWaiting(entry.customerWaiting || '');
-    setFormStatus(
-      entry.status === 'Cố Vấn Đang Tiếp Nhận' ? 'Đang Tiếp Nhận' : entry.status
-    );
+    setFormStatus(normalizeAdvisorStatus(entry.status));
     setFormPriority(entry.priority ?? linkedApt?.priority ?? '');
     setFormLocation(entry.location || linkedApt?.location || 'Vũng Tàu');
     setFormContent(
@@ -429,21 +514,22 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
   };
 
   const handleSaveProgress = async (overrideStatus?: ReceptionStatus) => {
-    if (!selectedEntry || !canModifyEntry(selectedEntry)) return;
+    if (!activeModalEntry || isSelectedEntryDeleted || !canModifyEntry(activeModalEntry)) return;
+    if (overrideStatus === 'Đã Giao Xe' && formStatus !== 'Chờ Giao Xe') return;
 
     const finalStatus: ReceptionStatus = overrideStatus || formStatus;
     const nowIso = new Date().toISOString();
 
     const updatedPayload: ReceptionEntry = {
-      ...selectedEntry,
+      ...activeModalEntry,
       licensePlate:
         isManager && formPlate.trim()
           ? formPlate.trim().toUpperCase()
-          : selectedEntry.licensePlate,
+          : activeModalEntry.licensePlate,
       advisorName:
         isManager && formAdvisor.trim()
           ? formAdvisor.trim()
-          : selectedEntry.advisorName,
+          : activeModalEntry.advisorName,
       serviceTypes: formServiceTypes.length > 0 ? formServiceTypes : ['Bảo Dưỡng'],
       deliveryDate: formDeliveryDate.trim(),
       carWash: formCarWash.trim(),
@@ -454,13 +540,15 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
       appointmentContent: formContent.trim(),
       notes: formContent.trim(),
       receivedAt:
-        finalStatus === 'Đã Tiếp Nhận' && !selectedEntry.receivedAt
+        finalStatus !== 'Chờ Tiếp Nhận' &&
+        !isReceivingStatus(finalStatus) &&
+        !activeModalEntry.receivedAt
           ? nowIso
-          : selectedEntry.receivedAt,
+          : activeModalEntry.receivedAt,
       deliveredAt:
         finalStatus === 'Đã Giao Xe' || finalStatus === 'Hoàn Thành'
           ? nowIso
-          : selectedEntry.deliveredAt,
+          : activeModalEntry.deliveredAt,
     };
 
     setIsUpdatingEntry(true);
@@ -472,11 +560,40 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
     }
   };
 
+  const handleQuickStatusChange = async (
+    entry: ReceptionEntry,
+    nextStatus: ReceptionStatus
+  ) => {
+    if (!canModifyEntry(entry) || nextStatus === entry.status) return;
+    const nowIso = new Date().toISOString();
+    const updatedPayload: ReceptionEntry = {
+      ...entry,
+      status: nextStatus,
+      receivedAt:
+        nextStatus !== 'Chờ Tiếp Nhận' &&
+        !isReceivingStatus(nextStatus) &&
+        !entry.receivedAt
+          ? nowIso
+          : entry.receivedAt,
+      deliveredAt:
+        nextStatus === 'Đã Giao Xe' || nextStatus === 'Hoàn Thành'
+          ? nowIso
+          : entry.deliveredAt,
+    };
+
+    setQuickUpdatingId(entry.id);
+    try {
+      await onUpdateReceptionStatus(updatedPayload);
+    } finally {
+      setQuickUpdatingId(null);
+    }
+  };
+
   const handleReturnToQueue = async () => {
-    if (!selectedEntry || !canReturnEntryToQueue(selectedEntry)) return;
+    if (!activeModalEntry || isSelectedEntryDeleted || !canReturnEntryToQueue(activeModalEntry)) return;
     setIsReturning(true);
     try {
-      await onReturnToWaitingQueue(selectedEntry);
+      await onReturnToWaitingQueue(activeModalEntry);
       setSelectedEntry(null);
     } finally {
       setIsReturning(false);
@@ -583,7 +700,17 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
         </div>
 
         {/* Right Controls */}
-        <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {onOpenNewAppointment && (
+            <button
+              type="button"
+              onClick={onOpenNewAppointment}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#18181B] hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:hover:bg-[#E4E4E7] text-white dark:text-[#09090B] font-bold text-xs shadow-xs transition-colors cursor-pointer"
+            >
+              <CalendarPlus className="w-4 h-4" />
+              <span>Đặt Hẹn Mới</span>
+            </button>
+          )}
           {isAdvisorRole ? (
             myPickupRequest ? (
               <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40">
@@ -804,11 +931,11 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
       </div>
 
       {/* Main Dealership Advisor Tracking Table */}
-      <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-emerald-900/70 shadow-xs bg-white dark:bg-[#073b2f]">
+      <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-xs bg-white dark:bg-[#111827]">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 dark:bg-[#111927] text-slate-500 dark:text-slate-300 text-xs font-bold uppercase tracking-wider border-b border-slate-200 dark:border-emerald-900/70">
+              <tr className="bg-slate-50 dark:bg-[#111927] text-slate-500 dark:text-slate-300 text-xs font-bold uppercase tracking-wider border-b border-slate-200 dark:border-slate-800">
                 <th className="py-3.5 px-5 w-14 text-center">#</th>
                 <th className="py-3.5 px-5 min-w-[200px]">BIỂN SỐ</th>
                 <th className="py-3.5 px-5 text-center min-w-[190px]">TRẠNG THÁI</th>
@@ -822,7 +949,7 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
             </thead>
             <tbody>
               {advisorVehicles.length === 0 ? (
-                <tr className="bg-white dark:bg-[#094738]">
+                <tr className="bg-white dark:bg-[#111827]">
                   <td
                     colSpan={showAdvisorColumn ? 7 : 6}
                     className="py-14 px-6 text-center"
@@ -840,7 +967,6 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
               ) : (
                 advisorVehicles.map((entry, idx) => {
                   const receiving = isReceivingStatus(entry.status);
-                  const delivered = isCompletedOrDeliveredStatus(entry.status);
                   const elapsedMins = getElapsedMinutes(
                     entry.assignedAt || entry.createdAt,
                     now
@@ -857,16 +983,14 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                   const bookedContent = entry.appointmentContent || linkedApt?.content;
 
                   const rowBg = isDeliveryOverdue
-                    ? 'bg-red-50 hover:bg-red-100/80 dark:bg-[#3d1722] dark:hover:bg-[#4c1d2b] ring-1 ring-inset ring-red-300 dark:ring-red-500/50'
-                    : idx % 2 === 0
-                    ? 'bg-white hover:bg-emerald-50/60 dark:bg-[#085341] dark:hover:bg-[#0a614c]'
-                    : 'bg-emerald-50/35 hover:bg-emerald-50/80 dark:bg-[#074435] dark:hover:bg-[#095542]';
+                    ? 'bg-red-100 hover:bg-red-200/80 dark:bg-red-950/80 dark:hover:bg-red-900/80 border-l-4 border-l-red-600 ring-1 ring-inset ring-red-300 dark:ring-red-500/50'
+                    : getStatusRowClasses(entry.status);
 
                   return (
                     <tr
                       key={entry.id}
                       onClick={() => handleOpenDetail(entry)}
-                      className={`${rowBg} border-b border-slate-200 dark:border-emerald-950/70 transition-colors cursor-pointer group`}
+                      className={`${rowBg} border-b border-slate-200/80 dark:border-slate-800/90 transition-colors cursor-pointer group`}
                     >
                       <td className="py-4 px-5 text-center text-sm font-semibold text-slate-500 dark:text-emerald-100/90 font-mono">
                         {idx + 1}
@@ -944,17 +1068,40 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                               </span>
                             )}
                           </div>
-                        ) : entry.status === 'Đã Tiếp Nhận' ? (
-                          <span className="inline-flex items-center px-3 py-1 rounded-md bg-emerald-50 dark:bg-emerald-500/20 border border-emerald-200 dark:border-emerald-400/30 text-emerald-800 dark:text-emerald-50 text-xs font-semibold">
-                            Đã Tiếp Nhận
-                          </span>
-                        ) : delivered ? (
-                          <span className="inline-flex items-center px-3 py-1 rounded-md bg-sky-50 dark:bg-sky-500/20 border border-sky-200 dark:border-sky-400/40 text-sky-700 dark:text-sky-200 text-xs font-bold">
-                            {entry.status}
-                          </span>
+                        ) : canEdit ? (
+                          <div
+                            className="inline-flex items-center justify-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <select
+                              value={normalizeAdvisorStatus(entry.status)}
+                              disabled={quickUpdatingId === entry.id}
+                              onChange={(e) =>
+                                handleQuickStatusChange(
+                                  entry,
+                                  e.target.value as ReceptionStatus
+                                )
+                              }
+                              aria-label={`Trạng thái xe ${entry.licensePlate}`}
+                              title="Chọn để cập nhật nhanh trạng thái tiến độ xe"
+                              className={`px-3 py-1.5 rounded-md border text-xs font-semibold cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/40 transition-colors disabled:opacity-60 ${getStatusBadgeClasses(
+                                entry.status
+                              )}`}
+                            >
+                              {ADVISOR_STATUS_OPTIONS.map((st) => (
+                                <option key={st} value={st} className={modalOptionClass}>
+                                  {st}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
                         ) : (
-                          <span className="inline-flex items-center px-3 py-1 rounded-md bg-amber-50 dark:bg-amber-500/20 border border-amber-200 dark:border-amber-400/40 text-amber-800 dark:text-amber-200 text-xs font-bold">
-                            {entry.status}
+                          <span
+                            className={`inline-flex items-center px-3 py-1 rounded-md border text-xs font-semibold ${getStatusBadgeClasses(
+                              entry.status
+                            )}`}
+                          >
+                            {normalizeAdvisorStatus(entry.status)}
                           </span>
                         )}
                       </td>
@@ -1040,6 +1187,33 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
 
             {/* Modal Form Body */}
             <div className="p-6 space-y-4 text-sm">
+              {isSelectedEntryDeleted && (
+                <div className="p-3 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 text-red-700 dark:text-red-200 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>Phiếu xe này đã bị xóa bởi nhân viên khác. Vui lòng đóng cửa sổ.</span>
+                </div>
+              )}
+
+              {!isSelectedEntryDeleted && isSelectedEntryChangedExternally && liveSelectedEntry && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      Phiếu xe vừa được cập nhật bởi{' '}
+                      <strong>{liveSelectedEntry.updatedByName || 'đồng nghiệp'}</strong> (Trạng thái hiện tại:{' '}
+                      <strong>{liveSelectedEntry.status}</strong>).
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDetail(liveSelectedEntry)}
+                    className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] transition-colors cursor-pointer shrink-0"
+                  >
+                    Tải lại mới nhất
+                  </button>
+                </div>
+              )}
+
               {/* Row 1: Biển Số | Cố Vấn */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -1251,16 +1425,24 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                     value={formStatus}
                     disabled={
                       selectedEntry.status === 'Chờ Tiếp Nhận' ||
+                      isCompletedOrDeliveredStatus(selectedEntry.status) ||
                       !canModifyEntry(selectedEntry)
                     }
                     onChange={(e) =>
                       setFormStatus(e.target.value as ReceptionStatus)
                     }
-                    className={modalInputClass}
+                    className={`w-full px-3.5 py-2.5 border rounded-lg text-sm font-semibold focus:outline-none focus:border-blue-500 disabled:opacity-65 disabled:cursor-not-allowed ${getStatusBadgeClasses(
+                      formStatus
+                    )}`}
                   >
                     {selectedEntry.status === 'Chờ Tiếp Nhận' && (
                       <option value="Chờ Tiếp Nhận" className={modalOptionClass}>
                         Chờ Tiếp Nhận
+                      </option>
+                    )}
+                    {isCompletedOrDeliveredStatus(selectedEntry.status) && (
+                      <option value={selectedEntry.status} className={modalOptionClass}>
+                        {selectedEntry.status}
                       </option>
                     )}
                     {ADVISOR_STATUS_OPTIONS.map((st) => (
@@ -1336,8 +1518,8 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                   <div className="p-2.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs flex items-center gap-2">
                     <Lock className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      {selectedEntry.status === 'Hoàn Thành'
-                        ? 'Phiếu tiếp nhận đã hoàn thành.'
+                      {isCompletedOrDeliveredStatus(selectedEntry.status)
+                        ? 'Phiếu tiếp nhận đã giao xe / hoàn thành.'
                         : 'Chế độ chỉ xem.'}
                     </span>
                   </div>
@@ -1345,35 +1527,76 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
 
               {/* Bottom Action Buttons */}
               <div className="pt-2 flex items-center justify-between gap-2.5 flex-wrap">
-                {selectedEntry.status === 'Chờ Tiếp Nhận' ? (
+                {isSelectedEntryDeleted ? (
+                  <div className="w-full text-xs text-red-600 dark:text-red-300 font-medium">
+                    Phiếu xe không còn tồn tại trên máy chủ.
+                  </div>
+                ) : activeModalEntry && activeModalEntry.status === 'Chờ Tiếp Nhận' ? (
                   <div className="w-full text-xs text-slate-500 dark:text-slate-400">
                     Xe đang chờ điều phối từ bảng <strong>Lễ Tân</strong>.
                   </div>
                 ) : (
-                  canModifyEntry(selectedEntry) && (
+                  activeModalEntry &&
+                  canModifyEntry(activeModalEntry) && (
                     <>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <button
-                          type="button"
-                          disabled={isUpdatingEntry || isReturning}
-                          onClick={() => handleSaveProgress('Đã Tiếp Nhận')}
-                          className="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {isUpdatingEntry ? 'Đang lưu...' : 'Kết Thúc Tiếp Nhận'}
-                        </button>
+                        {isReceivingStatus(activeModalEntry.status) ? (
+                          <button
+                            type="button"
+                            disabled={isUpdatingEntry || isReturning}
+                            onClick={() =>
+                              handleSaveProgress(
+                                isReceivingStatus(formStatus)
+                                  ? 'Đang Sửa Chữa'
+                                  : formStatus
+                              )
+                            }
+                            className="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {isUpdatingEntry ? 'Đang lưu...' : 'Kết Thúc Tiếp Nhận'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isUpdatingEntry || isReturning}
+                            onClick={() => handleSaveProgress()}
+                            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Save className="w-4 h-4" />
+                            <span>
+                              {isUpdatingEntry ? 'Đang lưu...' : 'Lưu Tiến Độ'}
+                            </span>
+                          </button>
+                        )}
 
-                        <button
-                          type="button"
-                          disabled={isUpdatingEntry || isReturning}
-                          onClick={() => handleSaveProgress('Đã Giao Xe')}
-                          className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          Giao Xe
-                        </button>
+                        {(() => {
+                          const canDeliver =
+                            !isCompletedOrDeliveredStatus(activeModalEntry.status) &&
+                            formStatus === 'Chờ Giao Xe';
+                          return (
+                            <button
+                              type="button"
+                              disabled={!canDeliver || isUpdatingEntry || isReturning}
+                              onClick={() => handleSaveProgress('Đã Giao Xe')}
+                              title={
+                                canDeliver
+                                  ? 'Xác nhận giao xe cho khách hàng'
+                                  : 'Chỉ được bấm Giao Xe khi xe đang ở trạng thái Chờ Giao Xe'
+                              }
+                              className={
+                                canDeliver
+                                  ? 'px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50'
+                                  : 'px-4 py-2.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700 text-sm font-semibold cursor-not-allowed'
+                              }
+                            >
+                              Giao Xe
+                            </button>
+                          );
+                        })()}
                       </div>
 
                       <div className="flex items-center gap-2 flex-wrap">
-                        {canReturnEntryToQueue(selectedEntry) && (
+                        {canReturnEntryToQueue(activeModalEntry) && (
                           <button
                             type="button"
                             disabled={isUpdatingEntry || isReturning}
@@ -1388,15 +1611,17 @@ export const AdvisorTab: React.FC<AdvisorTabProps> = ({
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          disabled={isUpdatingEntry || isReturning}
-                          onClick={() => handleSaveProgress()}
-                          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-600/80 text-slate-800 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          <Save className="w-3.5 h-3.5" />
-                          <span>Lưu Tiến Độ</span>
-                        </button>
+                        {isReceivingStatus(activeModalEntry.status) && (
+                          <button
+                            type="button"
+                            disabled={isUpdatingEntry || isReturning}
+                            onClick={() => handleSaveProgress()}
+                            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-600/80 text-slate-800 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>Lưu Tiến Độ</span>
+                          </button>
+                        )}
                       </div>
                     </>
                   )

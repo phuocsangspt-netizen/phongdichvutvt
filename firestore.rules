@@ -68,6 +68,15 @@ service cloud.firestore {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
 
+    function isOptionalHttpsUrl(data, field, maxLen) {
+      return !(field in data)
+        || (
+          data[field] is string
+          && data[field].size() <= maxLen
+          && (data[field] == '' || data[field].matches('^https://.*'))
+        );
+    }
+
     function isValidRole(role) {
       return role in ['quan_ly', 'le_tan', 'co_van', 'dat_hen'];
     }
@@ -305,7 +314,7 @@ service cloud.firestore {
         && (!('allowReceptionCheckInWithoutAppointment' in data) || data.allowReceptionCheckInWithoutAppointment is bool)
         && (!('defaultDurationMinutes' in data) || (data.defaultDurationMinutes is number && data.defaultDurationMinutes >= 15 && data.defaultDurationMinutes <= 240))
         && isOptionalString(data, 'spreadsheetId', 160)
-        && isOptionalString(data, 'spreadsheetUrl', 300)
+        && isOptionalHttpsUrl(data, 'spreadsheetUrl', 300)
         && isOptionalString(data, 'sheetTitle', 160)
         && (!('isAutoSyncEnabled' in data) || data.isAutoSyncEnabled is bool)
         && (!('syncIntervalSeconds' in data) || (data.syncIntervalSeconds is number && data.syncIntervalSeconds >= 10 && data.syncIntervalSeconds <= 3600))
@@ -353,6 +362,7 @@ service cloud.firestore {
         && isValidId(staffId)
         && isValidStaffAccount(incoming())
         && incoming().id == existing().id
+        && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && (
           (isAdmin() && (staffId != 'phuocsangspt_gmail_com' || isBootstrappedAdmin()))
@@ -433,10 +443,10 @@ service cloud.firestore {
           isAdmin()
           || (
             isActiveStaff()
-            && staffDoc().permissions.canCreateAppointments == true
+            && incoming().status in ['Chờ Xác Nhận', 'Đã Xác Nhận']
             && (
-              staffDoc().permissions.canEditAppointments == true
-              || incoming().status == 'Chờ Xác Nhận'
+              staffDoc().permissions.canCreateAppointments == true
+              || staffDoc().role == 'co_van'
             )
           )
         );
@@ -459,6 +469,21 @@ service cloud.firestore {
               'location', 'appointmentDate', 'appointmentTime', 'durationMinutes',
               'bayId', 'bayName', 'content', 'cancelReason', 'cardColor',
               'updatedByEmail', 'updatedByName', 'updatedAt'
+            ])
+          )
+          || (
+            isActiveStaff()
+            && (
+              staffDoc().permissions.canCreateAppointments == true
+              || staffDoc().role == 'co_van'
+            )
+            && existing().status == 'Chờ Xác Nhận'
+            && incoming().status == 'Đã Xác Nhận'
+            && incoming().appointmentDate == existing().appointmentDate
+            && incoming().appointmentTime == existing().appointmentTime
+            && incoming().durationMinutes == existing().durationMinutes
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'cardColor', 'updatedByEmail', 'updatedByName', 'updatedAt'
             ])
           )
           || (
@@ -522,12 +547,17 @@ service cloud.firestore {
         && (!('createdByUid' in incoming()) || incoming().createdByUid == request.auth.uid)
         && (
           isAdmin()
-          || (isActiveStaff() && staffDoc().permissions.canCheckInCars == true)
+          || (
+            isActiveStaff()
+            && staffDoc().permissions.canCheckInCars == true
+            && incoming().status in ['Chờ Tiếp Nhận', 'Đang Tiếp Nhận', 'Cố Vấn Đang Tiếp Nhận']
+          )
         );
       allow update: if isVerifiedUser()
         && isValidId(entryId)
         && isValidReceptionEntry(incoming())
         && incoming().id == existing().id
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid)
         && (
           isAdmin()
@@ -535,13 +565,14 @@ service cloud.firestore {
             isActiveStaff()
             && staffDoc().permissions.canCheckInCars == true
             && existing().status in ['Chờ Tiếp Nhận', 'Đang Tiếp Nhận', 'Cố Vấn Đang Tiếp Nhận']
+            && incoming().status in ['Chờ Tiếp Nhận', 'Đang Tiếp Nhận', 'Cố Vấn Đang Tiếp Nhận']
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'licensePlate', 'hasAppointment', 'appointmentId', 'appointmentTime',
               'appointmentContent', 'suggestedAdvisorName',
               'advisorName', 'cardTicketNumber', 'cardSlotCode', 'serviceTypes',
               'customerName', 'phoneNumber', 'status', 'notes', 'badgeType',
               'deliveryDate', 'carWash', 'customerWaiting', 'priority', 'location',
-              'assignedAt', 'assignedByName', 'receivedAt', 'deliveredAt',
+              'assignedAt', 'assignedByName',
               'updatedByEmail', 'updatedByName', 'updatedAt'
             ])
           )
@@ -551,7 +582,9 @@ service cloud.firestore {
             && staffDoc().permissions.canUpdateVehicleStatus == true
             && existing().advisorName == staffDoc().fullName
             && existing().status != 'Chờ Tiếp Nhận'
+            && existing().status != 'Đã Giao Xe'
             && existing().status != 'Hoàn Thành'
+            && incoming().status != 'Chờ Tiếp Nhận'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'serviceTypes', 'appointmentContent', 'status', 'notes',
               'deliveryDate', 'carWash', 'customerWaiting', 'priority', 'location',
@@ -609,7 +642,7 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(settingId) && isAdmin();
     }
 
-    // 6. Immutable Audit Logs (Create by active staff for own identity; read only by Admin)
+    // 6. Audit Logs (Create by active staff for own identity; read/prune only by Admin; updates forbidden)
     match /auditLogs/{logId} {
       allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
       allow list: if isAdmin();
@@ -619,8 +652,12 @@ service cloud.firestore {
         && incoming().id == logId
         && incoming().actorUid == request.auth.uid
         && incoming().actorEmail == authEmailLower()
-        && (isAdmin() || isActiveStaff());
-      allow update, delete: if false;
+        && (
+          (isBootstrappedAdmin() && incoming().actorRole == 'quan_ly')
+          || (isActiveStaff() && incoming().actorRole == staffDoc().role)
+        );
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(logId) && isAdmin();
     }
 
     // 7. Non-PII Service Advisor Directory (auto-synced from active co_van accounts)

@@ -124,7 +124,9 @@ export const Header: React.FC<HeaderProps> = ({
   const roleInfo = getRoleBadge(currentUser.role);
   const perms = currentUser.permissions;
   const canCreateAppointments =
-    currentUser.role === 'quan_ly' || perms.canCreateAppointments;
+    currentUser.role === 'quan_ly' ||
+    currentUser.role === 'co_van' ||
+    perms.canCreateAppointments;
 
   return (
     <header className="bg-[#FFFFFF] dark:bg-[#141417] border-b border-[#E2E8F0] dark:border-[#27272A] sticky top-0 z-30 transition-colors duration-200">
@@ -137,11 +139,11 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
           <div className="flex items-center gap-2 min-w-0">
             <h1 className="text-sm sm:text-base font-bold tracking-tight text-[#18181B] dark:text-[#F4F4F5] uppercase whitespace-nowrap truncate">
-              {systemSettings.workshopName || 'Hãng Xe Auto Service'}
+              {systemSettings.workshopName || 'Toyota Vũng Tàu'}
             </h1>
             <span className="text-[#CBD5E1] dark:text-[#3F3F46] hidden md:inline shrink-0">·</span>
             <span className="text-xs font-medium text-[#71717A] dark:text-[#A1A1AA] whitespace-nowrap hidden md:inline truncate">
-              {systemSettings.branchName || 'Vũng Tàu'}
+              {systemSettings.branchName || 'Phòng dịch vụ'}
             </span>
           </div>
         </div>

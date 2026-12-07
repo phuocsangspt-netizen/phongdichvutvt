@@ -8,6 +8,7 @@ import {
   deleteDoc,
   onSnapshot,
   query,
+  where,
   orderBy,
   limit,
   writeBatch,
@@ -30,6 +31,7 @@ import {
 } from '../types/appointment';
 import { DEFAULT_ROLE_PERMISSIONS } from '../data/mockData';
 import {
+  addDaysToDateString,
   doesDurationOverflowShift,
   formatDateVN,
   getLocalDateString,
@@ -456,13 +458,31 @@ export async function deleteAccessRequest(requestId: string): Promise<void> {
 // Appointments Real-time Sync
 // =============================================================================
 
+export interface AppointmentSubscriptionOptions {
+  startDate?: string;
+  endDate?: string;
+}
+
 export function subscribeAppointments(
   onData: (appointments: Appointment[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  options?: AppointmentSubscriptionOptions
 ) {
   const path = 'appointments';
+  const colRef = collection(db, path);
+  const q =
+    options?.startDate && options?.endDate
+      ? query(
+          colRef,
+          where('appointmentDate', '>=', options.startDate),
+          where('appointmentDate', '<=', options.endDate)
+        )
+      : options?.startDate
+      ? query(colRef, where('appointmentDate', '>=', options.startDate))
+      : colRef;
+
   return onSnapshot(
-    collection(db, path),
+    q,
     (snapshot) => {
       const list = snapshot.docs.map((d) => d.data() as Appointment);
       onData(list);
@@ -500,12 +520,21 @@ export function isActiveAppointmentRecord(apt: Appointment, todayStr: string): b
   return apt.appointmentDate >= todayStr;
 }
 
+export interface SaveAppointmentOptions {
+  skipConflictCheck?: boolean;
+  skipDuplicatePlateCheck?: boolean;
+}
+
 export async function saveAppointmentToFirestore(
   apt: Appointment,
   isNew: boolean,
-  actor: UserAccount
+  actor: UserAccount,
+  options?: SaveAppointmentOptions
 ): Promise<void> {
-  const safeId = sanitizeId(apt.id || `apt_${Date.now()}`, 'apt');
+  const safeId = sanitizeId(
+    apt.id || `apt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    'apt'
+  );
   const path = `appointments/${safeId}`;
   const nowIso = new Date().toISOString();
   const todayStr = getLocalDateString(new Date());
@@ -521,11 +550,14 @@ export async function saveAppointmentToFirestore(
   const normalizedPlate = normalizePlateKey(safePlate);
 
   // Layer 3: Live Firestore anti-overlap & Option 1 strict duplicate-plate guard
-  // Skip conflict checks only when transitioning an appointment to 'Đã Hủy' or when advisor updates status/content only
+  // Skip conflict checks when cancelling, when advisor updates status only, or when bay/time/plate are unchanged
   const isAdvisorStatusOnly =
     !isNew && actor.role !== 'quan_ly' && !actor.permissions.canEditAppointments;
+  const shouldSkipAllConflicts = Boolean(options?.skipConflictCheck) && !isNew;
+  const shouldCheckDuplicatePlate =
+    normalizedPlate.length >= 3 && (isNew || !options?.skipDuplicatePlateCheck);
 
-  if (apt.status !== 'Đã Hủy' && !isAdvisorStatusOnly) {
+  if (apt.status !== 'Đã Hủy' && !isAdvisorStatusOnly && !shouldSkipAllConflicts) {
     if (doesDurationOverflowShift(safeTime, safeDuration)) {
       throw new AppointmentConflictError(
         'SHIFT_OVERFLOW',
@@ -536,11 +568,34 @@ export async function saveAppointmentToFirestore(
     const newStart = timeToMinutes(safeTime);
     const newEnd = newStart + safeDuration;
 
-    const liveSnap = await getDocs(collection(db, 'appointments'));
-    const allLiveApts = liveSnap.docs.map((d) => d.data() as Appointment);
+    // Targeted single-field indexed queries (avoids reading full historical or future collections unnecessarily)
+    const appointmentsCol = collection(db, 'appointments');
+    let dayApts: Appointment[] = [];
+    let activeUpcomingApts: Appointment[] = [];
+
+    if (!shouldCheckDuplicatePlate) {
+      // Only rescheduling bay/time without changing plate -> query only that single day (~50-100 docs)
+      const daySnap = await getDocs(
+        query(appointmentsCol, where('appointmentDate', '==', safeDate))
+      );
+      dayApts = daySnap.docs.map((d) => d.data() as Appointment);
+    } else if (safeDate >= todayStr) {
+      const upcomingSnap = await getDocs(
+        query(appointmentsCol, where('appointmentDate', '>=', todayStr))
+      );
+      activeUpcomingApts = upcomingSnap.docs.map((d) => d.data() as Appointment);
+      dayApts = activeUpcomingApts.filter((a) => a.appointmentDate === safeDate);
+    } else {
+      const [daySnap, upcomingSnap] = await Promise.all([
+        getDocs(query(appointmentsCol, where('appointmentDate', '==', safeDate))),
+        getDocs(query(appointmentsCol, where('appointmentDate', '>=', todayStr))),
+      ]);
+      dayApts = daySnap.docs.map((d) => d.data() as Appointment);
+      activeUpcomingApts = upcomingSnap.docs.map((d) => d.data() as Appointment);
+    }
 
     // 1. Bay + Time overlap check (exclude self and cancelled appointments)
-    const bayConflict = allLiveApts.find((other) => {
+    const bayConflict = dayApts.find((other) => {
       if (other.id === safeId) return false;
       if (other.status === 'Đã Hủy') return false;
       if (other.appointmentDate !== safeDate || other.bayId !== safeBayId) return false;
@@ -561,9 +616,9 @@ export async function saveAppointmentToFirestore(
       );
     }
 
-    // 2. Option 1: Strict single active appointment per license plate across entire schedule
-    if (normalizedPlate.length >= 3) {
-      const plateConflict = allLiveApts.find((other) => {
+    // 2. Option 1: Strict single active appointment per license plate across active/upcoming schedule
+    if (shouldCheckDuplicatePlate) {
+      const plateConflict = activeUpcomingApts.find((other) => {
         if (other.id === safeId) return false;
         if (!isActiveAppointmentRecord(other, todayStr)) return false;
         return normalizePlateKey(other.licensePlate) === normalizedPlate;
@@ -644,10 +699,9 @@ export async function saveAppointmentToFirestore(
         })
       );
     } else {
-      // Advisor scoped update: strictly allowed fields matching firestore.rules Tier 3
+      // Scoped status transition (confirmation or advisor progress): strictly allowed keys matching firestore.rules
       await updateDoc(doc(db, 'appointments', safeId), {
         status: payload.status,
-        content: payload.content,
         cardColor: payload.cardColor,
         updatedByEmail: payload.updatedByEmail,
         updatedByName: payload.updatedByName,
@@ -663,7 +717,7 @@ export async function saveAppointmentToFirestore(
     const cancelSuffix =
       payload.status === 'Đã Hủy' && payload.cancelReason ? ` · Lý do: ${payload.cancelReason}` : '';
 
-    await writeAuditLog({
+    void writeAuditLog({
       action: actionType,
       targetType: 'appointment',
       targetId: safeId,
@@ -710,6 +764,44 @@ export async function syncAppointmentStatusFromWorkflow(
   }
 }
 
+/**
+ * Safely synchronizes a linked appointment directly by ID via transaction
+ * (handles cases where the appointment falls outside the active UI date window).
+ */
+export async function syncAppointmentByIdFromWorkflow(
+  appointmentId: string,
+  nextStatus: 'Chờ Tiếp Nhận' | 'Đang Làm' | 'Hoàn Thành',
+  actor: UserAccount
+): Promise<void> {
+  const safeId = sanitizeId(appointmentId, 'apt');
+  const path = `appointments/${safeId}`;
+  const cardColor =
+    nextStatus === 'Chờ Tiếp Nhận'
+      ? 'blue'
+      : nextStatus === 'Đang Làm'
+      ? 'amber'
+      : 'green';
+  try {
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, 'appointments', safeId);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const current = snap.data() as Appointment;
+      if (current.status === 'Hoàn Thành' || current.status === 'Đã Hủy') return;
+      if (current.status === nextStatus) return;
+      tx.update(ref, {
+        status: nextStatus,
+        cardColor,
+        updatedByEmail: clampStr(actor.email, 160),
+        updatedByName: clampStr(actor.fullName, 120),
+        updatedAt: new Date().toISOString(),
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function markAppointmentInProgressByReception(
   apt: Appointment,
   actor: UserAccount
@@ -726,7 +818,7 @@ export async function deleteAppointmentFromFirestore(
   const path = `appointments/${safeId}`;
   try {
     await deleteDoc(doc(db, 'appointments', safeId));
-    await writeAuditLog({
+    void writeAuditLog({
       action: 'DELETE_APPOINTMENT',
       targetType: 'appointment',
       targetId: safeId,
@@ -742,26 +834,115 @@ export async function deleteAppointmentFromFirestore(
 // Reception Queue Real-time Sync
 // =============================================================================
 
+export const ACTIVE_RECEPTION_STATUSES = [
+  'Chờ Tiếp Nhận',
+  'Đang Tiếp Nhận',
+  'Cố Vấn Đang Tiếp Nhận',
+  'Đã Tiếp Nhận',
+  'Đã Vào Khoang',
+  'Đang Sửa Chữa',
+  'Chờ Rửa Xe',
+  'Chờ Giao Xe',
+] as const;
+
+export interface ReceptionSubscriptionOptions {
+  onlyWaiting?: boolean;
+  recentLimit?: number;
+  startDate?: string;
+  endDate?: string;
+  includeAllActive?: boolean;
+}
+
+function sortReceptionList(list: ReceptionEntry[]): ReceptionEntry[] {
+  list.sort((a, b) =>
+    `${b.checkInDate} ${b.checkInTime}`.localeCompare(`${a.checkInDate} ${a.checkInTime}`)
+  );
+  return list;
+}
+
 export function subscribeReceptionEntries(
   onData: (entries: ReceptionEntry[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  options?: ReceptionSubscriptionOptions
 ) {
   const path = 'receptionEntries';
+  const colRef = collection(db, path);
+
+  const handleError = (error: Error) => {
+    if (onError) onError(error);
+    try {
+      handleFirestoreError(error, OperationType.LIST, path);
+    } catch {
+      // Logged
+    }
+  };
+
+  // Dual-stream operational mode: guarantees ALL active cars in workshop (even multi-day Đồng Sơn)
+  // PLUS recent completed/delivered cars up to recentLimit, using single-field indexes only.
+  if (options?.includeAllActive && options.recentLimit && options.recentLimit > 0) {
+    let activeMap = new Map<string, ReceptionEntry>();
+    let recentMap = new Map<string, ReceptionEntry>();
+    let hasActive = false;
+    let hasRecent = false;
+
+    const emitMerged = () => {
+      if (!hasActive && !hasRecent) return;
+      const merged = new Map<string, ReceptionEntry>();
+      recentMap.forEach((v, k) => merged.set(k, v));
+      activeMap.forEach((v, k) => merged.set(k, v));
+      onData(sortReceptionList(Array.from(merged.values())));
+    };
+
+    const activeQuery = query(colRef, where('status', 'in', [...ACTIVE_RECEPTION_STATUSES]));
+    const recentQuery = query(colRef, orderBy('createdAt', 'desc'), limit(options.recentLimit));
+
+    const unsubActive = onSnapshot(
+      activeQuery,
+      (snapshot) => {
+        activeMap = new Map(snapshot.docs.map((d) => [d.id, d.data() as ReceptionEntry]));
+        hasActive = true;
+        emitMerged();
+      },
+      handleError
+    );
+
+    const unsubRecent = onSnapshot(
+      recentQuery,
+      (snapshot) => {
+        recentMap = new Map(snapshot.docs.map((d) => [d.id, d.data() as ReceptionEntry]));
+        hasRecent = true;
+        emitMerged();
+      },
+      handleError
+    );
+
+    return () => {
+      unsubActive();
+      unsubRecent();
+    };
+  }
+
+  const q = options?.onlyWaiting
+    ? query(colRef, where('status', '==', 'Chờ Tiếp Nhận'))
+    : options?.startDate && options?.endDate
+    ? query(
+        colRef,
+        where('checkInDate', '>=', options.startDate),
+        where('checkInDate', '<=', options.endDate)
+      )
+    : options?.startDate
+    ? query(colRef, where('checkInDate', '>=', options.startDate))
+    : options?.recentLimit && options.recentLimit > 0
+    ? query(colRef, orderBy('createdAt', 'desc'), limit(options.recentLimit))
+    : colRef;
+
   return onSnapshot(
-    collection(db, path),
+    q,
     (snapshot) => {
       const list = snapshot.docs.map((d) => d.data() as ReceptionEntry);
-      list.sort((a, b) => `${b.checkInDate} ${b.checkInTime}`.localeCompare(`${a.checkInDate} ${a.checkInTime}`));
-      onData(list);
+      onData(sortReceptionList(list));
     },
-    (error) => {
-      if (onError) onError(error);
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch {
-        // Logged
-      }
-    }
+    handleError
   );
 }
 
@@ -785,12 +966,20 @@ export class ReceptionConflictError extends Error {
   }
 }
 
+export interface SaveReceptionOptions {
+  skipDuplicateCheck?: boolean;
+}
+
 export async function saveReceptionToFirestore(
   entry: ReceptionEntry,
   isNew: boolean,
-  actor: UserAccount
+  actor: UserAccount,
+  options?: SaveReceptionOptions
 ): Promise<void> {
-  const safeId = sanitizeId(entry.id || `rec_${Date.now()}`, 'rec');
+  const safeId = sanitizeId(
+    entry.id || `rec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    'rec'
+  );
   const path = `receptionEntries/${safeId}`;
   const nowIso = new Date().toISOString();
   const safeTypes = (entry.serviceTypes && entry.serviceTypes.length > 0 ? entry.serviceTypes : ['Bảo Dưỡng'])
@@ -798,14 +987,26 @@ export async function saveReceptionToFirestore(
     .map((t) => clampStr(t, 80));
   const normalizedTargetPlate = normalizePlateKey(entry.licensePlate);
 
-  if (normalizedTargetPlate.length >= 3) {
+  // Only scan active in-shop vehicles when creating a new reception or editing licensePlate.
+  // Skips ~98% of redundant reads on advisor status transitions & terminal deliveries!
+  const isAdvisorUpdateOnly =
+    !isNew && actor.role !== 'quan_ly' && !actor.permissions.canCheckInCars;
+  const shouldCheckDuplicatePlate =
+    normalizedTargetPlate.length >= 3 &&
+    !isTerminalReceptionStatus(entry.status) &&
+    !isAdvisorUpdateOnly &&
+    !options?.skipDuplicateCheck;
+
+  if (shouldCheckDuplicatePlate) {
     const activeSnap = await getDocs(
-      query(collection(db, 'receptionEntries'), orderBy('createdAt', 'desc'), limit(250))
+      query(
+        collection(db, 'receptionEntries'),
+        where('status', 'in', [...ACTIVE_RECEPTION_STATUSES])
+      )
     );
     const conflictingDoc = activeSnap.docs.find((d) => {
       if (!isNew && d.id === safeId) return false;
       const data = d.data() as ReceptionEntry;
-      if (isTerminalReceptionStatus(data.status)) return false;
       return normalizePlateKey(data.licensePlate) === normalizedTargetPlate;
     });
 
@@ -885,8 +1086,6 @@ export async function saveReceptionToFirestore(
         location: payload.location,
         assignedAt: payload.assignedAt,
         assignedByName: payload.assignedByName,
-        receivedAt: payload.receivedAt,
-        deliveredAt: payload.deliveredAt,
         updatedByEmail: payload.updatedByEmail,
         updatedByName: payload.updatedByName,
         updatedAt: payload.updatedAt,
@@ -916,7 +1115,7 @@ export async function saveReceptionToFirestore(
       ? `Chuyển xe ${payload.licensePlate} sang Cố Vấn ${payload.advisorName}`
       : `Cập nhật tiến độ xe ${payload.licensePlate} — ${payload.status}`;
 
-    await writeAuditLog({
+    void writeAuditLog({
       action: isNew ? 'CHECKIN_VEHICLE' : 'UPDATE_RECEPTION',
       targetType: 'reception',
       targetId: safeId,
@@ -976,7 +1175,7 @@ export async function transferReceptionToAdvisorAtomic(
       updatedResult = { ...current, ...patch };
     });
 
-    await writeAuditLog({
+    void writeAuditLog({
       action: 'TRANSFER_TO_ADVISOR',
       targetType: 'reception',
       targetId: safeId,
@@ -1041,7 +1240,7 @@ export async function recallReceptionToWaitingAtomic(
       });
     });
 
-    await writeAuditLog({
+    void writeAuditLog({
       action: 'RECALL_FROM_ADVISOR',
       targetType: 'reception',
       targetId: safeId,
@@ -1104,7 +1303,7 @@ export async function returnVehicleToWaitingQueue(
       });
     });
 
-    await writeAuditLog({
+    void writeAuditLog({
       action: 'RETURN_TO_WAITING_QUEUE',
       targetType: 'reception',
       targetId: safeId,
@@ -1128,7 +1327,7 @@ export async function deleteReceptionFromFirestore(
   const path = `receptionEntries/${safeId}`;
   try {
     await deleteDoc(doc(db, 'receptionEntries', safeId));
-    await writeAuditLog({
+    void writeAuditLog({
       action: 'DELETE_RECEPTION',
       targetType: 'reception',
       targetId: safeId,
@@ -1145,7 +1344,8 @@ export async function deleteReceptionFromFirestore(
 // =============================================================================
 
 export function subscribeAdvisorRequests(
-  onData: (requests: AdvisorPickupRequest[]) => void
+  onData: (requests: AdvisorPickupRequest[]) => void,
+  onError?: (err: Error) => void
 ) {
   const path = 'advisorRequests';
   return onSnapshot(
@@ -1157,6 +1357,7 @@ export function subscribeAdvisorRequests(
       onData(list);
     },
     (error) => {
+      if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -1208,7 +1409,8 @@ export async function cancelVehiclePickupRequest(requestId: string): Promise<voi
 // =============================================================================
 
 export function subscribeWorkshopSettings(
-  onData: (data: { systemSettings: Partial<SystemSettings>; sheetsConfig: Partial<GoogleSheetsConfig> } | null) => void
+  onData: (data: { systemSettings: Partial<SystemSettings>; sheetsConfig: Partial<GoogleSheetsConfig> } | null) => void,
+  onError?: (err: Error) => void
 ) {
   const path = 'settings/workshop';
   return onSnapshot(
@@ -1219,10 +1421,21 @@ export function subscribeWorkshopSettings(
         return;
       }
       const d = snap.data();
+      const rawWorkshopName = typeof d.workshopName === 'string' ? d.workshopName.trim() : '';
+      const rawBranchName = typeof d.branchName === 'string' ? d.branchName.trim() : '';
+      const normalizedWorkshopName =
+        !rawWorkshopName || rawWorkshopName.toLowerCase() === 'hãng xe auto service'
+          ? 'Toyota Vũng Tàu'
+          : d.workshopName;
+      const normalizedBranchName =
+        !rawBranchName || rawBranchName.toLowerCase() === 'chi nhánh vũng tàu'
+          ? 'Phòng dịch vụ'
+          : d.branchName;
+
       onData({
         systemSettings: {
-          workshopName: d.workshopName,
-          branchName: d.branchName,
+          workshopName: normalizedWorkshopName,
+          branchName: normalizedBranchName,
           phoneNumber: d.phoneNumber,
           address: d.address,
           autoSyncInterval: d.autoSyncInterval,
@@ -1240,6 +1453,7 @@ export function subscribeWorkshopSettings(
       });
     },
     (error) => {
+      if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.GET, path);
       } catch {
@@ -1256,8 +1470,8 @@ export async function saveWorkshopSettingsToFirestore(
 ): Promise<void> {
   const path = 'settings/workshop';
   const payload = cleanObject({
-    workshopName: clampStr(settings.workshopName || 'Hãng Xe Auto Service', 160),
-    branchName: clampStr(settings.branchName || 'Chi nhánh Vũng Tàu', 120),
+    workshopName: clampStr(settings.workshopName || 'Toyota Vũng Tàu', 160),
+    branchName: clampStr(settings.branchName || 'Phòng dịch vụ', 120),
     phoneNumber: clampStr(settings.phoneNumber, 30),
     address: clampStr(settings.address, 240),
     autoSyncInterval: Math.min(3600, Math.max(5, Number(settings.autoSyncInterval) || 15)),
@@ -1273,12 +1487,31 @@ export async function saveWorkshopSettingsToFirestore(
   });
 
   try {
-    await setDoc(doc(db, 'settings', 'workshop'), payload);
-    await writeAuditLog({
+    if (actor.role === 'quan_ly') {
+      await setDoc(doc(db, 'settings', 'workshop'), payload);
+    } else {
+      // Non-admin staff with canSyncSheets may only update Sheets backup fields per firestore.rules
+      await updateDoc(
+        doc(db, 'settings', 'workshop'),
+        cleanObject({
+          spreadsheetId: payload.spreadsheetId,
+          spreadsheetUrl: payload.spreadsheetUrl,
+          sheetTitle: payload.sheetTitle,
+          isAutoSyncEnabled: payload.isAutoSyncEnabled,
+          syncIntervalSeconds: payload.syncIntervalSeconds,
+          lastSyncedAt: payload.lastSyncedAt,
+          updatedAt: payload.updatedAt,
+        })
+      );
+    }
+    void writeAuditLog({
       action: 'UPDATE_SETTINGS',
       targetType: 'settings',
       targetId: 'workshop',
-      summary: `Cập nhật cấu hình xưởng: ${payload.workshopName} (${payload.branchName})`,
+      summary:
+        actor.role === 'quan_ly'
+          ? `Cập nhật cấu hình xưởng: ${payload.workshopName} (${payload.branchName})`
+          : `Cập nhật cấu hình sao lưu Google Sheets`,
       actor,
     });
   } catch (error) {
@@ -1340,6 +1573,7 @@ export function subscribeAuditLogs(onData: (logs: AuditLogEntry[]) => void) {
 
 /**
  * Bulk import helper (e.g., when Manager imports from Google Sheets or seeds initial data into Firestore).
+ * Uses safe 400-operation chunked batches to prevent hitting Firestore's 500-write batch limit or truncating records.
  */
 export async function bulkImportToFirestore(
   data: {
@@ -1349,18 +1583,19 @@ export async function bulkImportToFirestore(
   },
   actor: UserAccount
 ): Promise<void> {
-  const batch = writeBatch(db);
   const nowIso = new Date().toISOString();
+  const operations: Array<{ col: string; id: string; payload: Record<string, any> }> = [];
 
   if (data.appointments) {
-    data.appointments.slice(0, 150).forEach((apt) => {
+    data.appointments.forEach((apt) => {
       const safeId = sanitizeId(apt.id, 'apt');
       const safeTypes = (apt.serviceTypes && apt.serviceTypes.length > 0 ? apt.serviceTypes : ['Bảo Dưỡng'])
         .slice(0, 10)
         .map((t) => clampStr(t, 80));
-      batch.set(
-        doc(db, 'appointments', safeId),
-        cleanObject({
+      operations.push({
+        col: 'appointments',
+        id: safeId,
+        payload: cleanObject({
           id: safeId,
           licensePlate: clampStr(apt.licensePlate.toUpperCase(), 30),
           advisorName: clampStr(apt.advisorName, 120),
@@ -1382,20 +1617,21 @@ export async function bulkImportToFirestore(
           updatedByEmail: clampStr(actor.email, 160),
           updatedByName: clampStr(actor.fullName, 120),
           updatedAt: nowIso,
-        })
-      );
+        }),
+      });
     });
   }
 
   if (data.receptionEntries) {
-    data.receptionEntries.slice(0, 150).forEach((rec) => {
+    data.receptionEntries.forEach((rec) => {
       const safeId = sanitizeId(rec.id, 'rec');
       const safeTypes = (rec.serviceTypes && rec.serviceTypes.length > 0 ? rec.serviceTypes : ['Bảo Dưỡng'])
         .slice(0, 10)
         .map((t) => clampStr(t, 80));
-      batch.set(
-        doc(db, 'receptionEntries', safeId),
-        cleanObject({
+      operations.push({
+        col: 'receptionEntries',
+        id: safeId,
+        payload: cleanObject({
           id: safeId,
           licensePlate: clampStr(rec.licensePlate.toUpperCase(), 30),
           hasAppointment: Boolean(rec.hasAppointment),
@@ -1412,18 +1648,18 @@ export async function bulkImportToFirestore(
           status: rec.status,
           notes: clampStr(rec.notes, 1000),
           badgeType: rec.badgeType || '',
+          createdAt: rec.createdAt || undefined,
           updatedByEmail: clampStr(actor.email, 160),
           updatedByName: clampStr(actor.fullName, 120),
           updatedAt: nowIso,
-        })
-      );
+        }),
+      });
     });
   }
 
   if (data.userAccounts && actor.role === 'quan_ly') {
     data.userAccounts
       .filter((u) => u.email && u.email.includes('@'))
-      .slice(0, 100)
       .forEach((u) => {
         const emailLower = u.email.trim().toLowerCase();
         const staffId = emailToStaffId(emailLower);
@@ -1433,9 +1669,10 @@ export async function bulkImportToFirestore(
         const safeFullName = clampStr(u.fullName, 120);
         const safeRoleTitle = clampStr(u.roleTitle || 'Nhân Viên', 100);
         const safeAvatar = clampStr(u.avatar, 500);
-        batch.set(
-          doc(db, 'staff', staffId),
-          cleanObject({
+        operations.push({
+          col: 'staff',
+          id: staffId,
+          payload: cleanObject({
             id: staffId,
             email: clampStr(emailLower, 160),
             fullName: safeFullName,
@@ -1450,26 +1687,35 @@ export async function bulkImportToFirestore(
             createdAt: clampStr(u.createdAt || nowIso.split('T')[0], 64),
             updatedAt: nowIso,
             approvedBy: clampStr(actor.email, 160),
-          })
-        );
+          }),
+        });
         if (u.role === 'co_van' && u.isActive) {
-          batch.set(
-            doc(db, 'advisors', staffId),
-            cleanObject({
+          operations.push({
+            col: 'advisors',
+            id: staffId,
+            payload: cleanObject({
               id: staffId,
               name: safeFullName,
               role: safeRoleTitle,
               avatar: safeAvatar,
               isActive: true,
               updatedAt: nowIso,
-            })
-          );
+            }),
+          });
         }
       });
   }
 
+  const CHUNK_SIZE = 400;
   try {
-    await batch.commit();
+    for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      const chunk = operations.slice(i, i + CHUNK_SIZE);
+      chunk.forEach((op) => {
+        batch.set(doc(db, op.col, op.id), op.payload, { merge: true });
+      });
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'batch_import');
   }
@@ -1498,3 +1744,101 @@ export async function seedSampleWorkshopDataIfEmpty(
     return false;
   }
 }
+
+// ============================================================================
+// 8. Scoped 1-Way Backup Snapshot Fetcher (Firestore -> Google Sheets)
+// ============================================================================
+
+export type BackupScopePreset = '30d' | '90d' | 'month' | 'all';
+
+export const BACKUP_SCOPE_LABELS: Record<BackupScopePreset, string> = {
+  '30d': '30 ngày gần nhất',
+  '90d': '90 ngày gần nhất',
+  month: 'Tháng hiện tại',
+  all: 'Toàn bộ dữ liệu',
+};
+
+export interface FirestoreBackupSnapshot {
+  scope: BackupScopePreset;
+  scopeLabel: string;
+  startDate: string | null;
+  appointments: Appointment[];
+  receptionEntries: ReceptionEntry[];
+  userAccounts: UserAccount[];
+}
+
+/**
+ * Directly reads a complete, untruncated snapshot from Firestore for 1-way Google Sheets backup.
+ * Guarantees neither manual Push nor scheduled Auto-Backup ever truncates to the 250-row UI slice.
+ */
+export async function fetchBackupSnapshotFromFirestore(
+  scope: BackupScopePreset,
+  includeStaff: boolean
+): Promise<FirestoreBackupSnapshot> {
+  const now = new Date();
+  const todayStr = getLocalDateString(now);
+
+  let startDate: string | null = null;
+  if (scope === '30d') {
+    startDate = addDaysToDateString(todayStr, -30);
+  } else if (scope === '90d') {
+    startDate = addDaysToDateString(todayStr, -90);
+  } else if (scope === 'month') {
+    const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    startDate = getLocalDateString(firstOfMonth);
+  }
+
+  const appointmentsQuery = startDate
+    ? query(collection(db, 'appointments'), where('appointmentDate', '>=', startDate))
+    : collection(db, 'appointments');
+
+  const receptionQuery = startDate
+    ? query(collection(db, 'receptionEntries'), where('checkInDate', '>=', startDate))
+    : collection(db, 'receptionEntries');
+
+  try {
+    const [aptSnap, recSnap, staffSnap] = await Promise.all([
+      getDocs(appointmentsQuery),
+      getDocs(receptionQuery),
+      includeStaff ? getDocs(collection(db, 'staff')) : Promise.resolve(null),
+    ]);
+
+    const appointments = aptSnap.docs
+      .map((d) => d.data() as Appointment)
+      .sort((a, b) => {
+        const dateDiff = (b.appointmentDate || '').localeCompare(a.appointmentDate || '');
+        if (dateDiff !== 0) return dateDiff;
+        return (b.appointmentTime || '').localeCompare(a.appointmentTime || '');
+      });
+
+    const receptionEntries = recSnap.docs
+      .map((d) => d.data() as ReceptionEntry)
+      .sort((a, b) => {
+        const dateDiff = (b.checkInDate || '').localeCompare(a.checkInDate || '');
+        if (dateDiff !== 0) return dateDiff;
+        return (b.checkInTime || '').localeCompare(a.checkInTime || '');
+      });
+
+    const userAccounts = staffSnap
+      ? staffSnap.docs
+          .map((d) => d.data() as UserAccount)
+          .sort((a, b) => {
+            if (a.role === 'quan_ly' && b.role !== 'quan_ly') return -1;
+            if (b.role === 'quan_ly' && a.role !== 'quan_ly') return 1;
+            return (a.fullName || '').localeCompare(b.fullName || '', 'vi');
+          })
+      : [];
+
+    return {
+      scope,
+      scopeLabel: BACKUP_SCOPE_LABELS[scope],
+      startDate,
+      appointments,
+      receptionEntries,
+      userAccounts,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'appointments/receptionEntries');
+  }
+}
+

@@ -105,10 +105,6 @@ export const SERVICE_TYPE_OPTIONS = [
 export const STATUS_OPTIONS = [
   'Chờ Xác Nhận',
   'Đã Xác Nhận',
-  'Chờ Tiếp Nhận',
-  'Đang Làm',
-  'Hoàn Thành',
-  'Đã Hủy',
 ];
 
 export const PRIORITY_OPTIONS = [

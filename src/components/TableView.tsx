@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Appointment } from '../types/appointment';
 import { Edit, CheckCircle2, Calendar } from 'lucide-react';
 import { formatDateVN } from '../utils/timeSlots';
@@ -25,23 +25,42 @@ export const TableView: React.FC<TableViewProps> = ({
   onQuickConfirm,
 }) => {
   const [dateScope, setDateScope] = useState<'all' | 'selected_day'>('selected_day');
+  const [displayLimit, setDisplayLimit] = useState<number>(100);
 
   // When searching by plate/customer/phone, automatically search across all dates for instant lookup
   const effectiveScope = searchQuery.trim() ? 'all' : dateScope;
 
-  const visibleAppointments = (
-    effectiveScope === 'selected_day'
-      ? appointments.filter((a) => a.appointmentDate === selectedDate)
-      : appointments
-  )
-    .slice()
-    .sort((a, b) =>
+  useEffect(() => {
+    setDisplayLimit(100);
+  }, [effectiveScope, selectedDate, searchQuery]);
+
+  const { visibleAppointments, selectedDayCount } = useMemo(() => {
+    let dayCount = 0;
+    const filtered: Appointment[] = [];
+    for (const a of appointments) {
+      if (a.appointmentDate === selectedDate) {
+        dayCount++;
+      }
+      if (effectiveScope === 'all' || a.appointmentDate === selectedDate) {
+        filtered.push(a);
+      }
+    }
+    filtered.sort((a, b) =>
       `${b.appointmentDate} ${a.appointmentTime}`.localeCompare(
         `${a.appointmentDate} ${b.appointmentTime}`
       )
     );
+    return {
+      visibleAppointments: filtered,
+      selectedDayCount: dayCount,
+    };
+  }, [appointments, effectiveScope, selectedDate]);
 
-  const selectedDayCount = appointments.filter((a) => a.appointmentDate === selectedDate).length;
+  const renderedAppointments = useMemo(
+    () => visibleAppointments.slice(0, displayLimit),
+    [visibleAppointments, displayLimit]
+  );
+  const remainingCount = Math.max(0, visibleAppointments.length - renderedAppointments.length);
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -141,14 +160,14 @@ export const TableView: React.FC<TableViewProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-            {visibleAppointments.length === 0 ? (
+            {renderedAppointments.length === 0 ? (
               <tr>
                 <td colSpan={9} className="py-12 text-center text-slate-500 dark:text-slate-400">
                   Không có lịch hẹn nào phù hợp.
                 </td>
               </tr>
             ) : (
-              visibleAppointments.map((apt) => (
+              renderedAppointments.map((apt) => (
                 <tr
                   key={apt.id}
                   onClick={() => onEditAppointment(apt)}
@@ -204,6 +223,8 @@ export const TableView: React.FC<TableViewProps> = ({
                           'https://api.dicebear.com/7.x/avataaars/svg?seed=Felix'
                         }
                         alt={apt.advisorName}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-6 h-6 rounded-full border border-slate-200 dark:border-slate-700"
                       />
@@ -272,6 +293,23 @@ export const TableView: React.FC<TableViewProps> = ({
           </tbody>
         </table>
       </div>
+      {remainingCount > 0 && (
+        <div className="px-5 py-3 bg-slate-50/80 dark:bg-[#141d2e] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap text-xs">
+          <span className="text-slate-600 dark:text-slate-400 tabular-nums">
+            Đang hiển thị{' '}
+            <strong className="text-slate-900 dark:text-white">{renderedAppointments.length}</strong>{' '}
+            / <strong className="text-slate-900 dark:text-white">{visibleAppointments.length}</strong>{' '}
+            lịch hẹn
+          </span>
+          <button
+            type="button"
+            onClick={() => setDisplayLimit((prev) => prev + 100)}
+            className="px-3.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold transition-colors cursor-pointer"
+          >
+            Xem thêm {Math.min(100, remainingCount)} lịch hẹn
+          </button>
+        </div>
+      )}
     </div>
   );
 };

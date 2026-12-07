@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Appointment } from '../types/appointment';
 import { ChevronLeft, ChevronRight, Plus, CheckCircle2, Clock, User } from 'lucide-react';
 import {
@@ -9,6 +9,7 @@ import {
   getWeekDateRange,
   isPastDate,
 } from '../utils/timeSlots';
+import { useLiveClock } from '../hooks/useWorkshopRuntime';
 
 interface WeekCalendarViewProps {
   currentDate: string;
@@ -30,23 +31,39 @@ export const WeekCalendarView: React.FC<WeekCalendarViewProps> = ({
   appointments,
   canCreate,
   canQuickConfirm,
-  now = new Date(),
+  now: nowProp,
   onDateChange,
   onSelectDayTimeline,
   onCreateForDate,
   onEditAppointment,
   onQuickConfirm,
 }) => {
+  const liveNow = useLiveClock(30000);
+  const now = nowProp ?? liveNow;
   const todayStr = getLocalDateString(now);
-  const weekDates = getWeekDateRange(currentDate);
+  const weekDates = useMemo(() => getWeekDateRange(currentDate), [currentDate]);
   const weekStart = weekDates[0];
   const weekEnd = weekDates[6];
 
-  const weekAppointments = appointments.filter(
-    (a) => a.appointmentDate >= weekStart && a.appointmentDate <= weekEnd
-  );
-  const activeWeekCount = weekAppointments.filter((a) => a.status !== 'Đã Hủy').length;
-  const pendingConfirmCount = weekAppointments.filter((a) => a.status === 'Chờ Xác Nhận').length;
+  const { dayAppointmentsMap, activeWeekCount, pendingConfirmCount } = useMemo(() => {
+    const map = new Map<string, Appointment[]>();
+    let active = 0;
+    let pending = 0;
+    for (const a of appointments) {
+      if (a.appointmentDate < weekStart || a.appointmentDate > weekEnd) continue;
+      if (a.status !== 'Đã Hủy') active++;
+      if (a.status === 'Chờ Xác Nhận') pending++;
+      const bucket = map.get(a.appointmentDate);
+      if (bucket) bucket.push(a);
+      else map.set(a.appointmentDate, [a]);
+    }
+    map.forEach((list) => list.sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime)));
+    return {
+      dayAppointmentsMap: map,
+      activeWeekCount: active,
+      pendingConfirmCount: pending,
+    };
+  }, [appointments, weekStart, weekEnd]);
 
   const getCardAccent = (status: Appointment['status']) => {
     switch (status) {
@@ -144,9 +161,7 @@ export const WeekCalendarView: React.FC<WeekCalendarViewProps> = ({
           {weekDates.map((dateStr, idx) => {
             const isToday = dateStr === todayStr;
             const isPast = isPastDate(dateStr, now);
-            const dayApts = appointments
-              .filter((a) => a.appointmentDate === dateStr)
-              .sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime));
+            const dayApts = dayAppointmentsMap.get(dateStr) || [];
             const activeCount = dayApts.filter((a) => a.status !== 'Đã Hủy').length;
 
             return (

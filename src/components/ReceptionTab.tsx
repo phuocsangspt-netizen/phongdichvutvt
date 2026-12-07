@@ -23,11 +23,15 @@ import {
   X,
   Pencil,
   Save,
+  Tv,
+  ExternalLink,
 } from 'lucide-react';
 import {
   normalizePlateKey,
   isTerminalReceptionStatus,
 } from '../services/firestoreService';
+import { formatDateVN, getLocalDateString } from '../utils/timeSlots';
+import { useLiveClock, useSharedSecondNow } from '../hooks/useWorkshopRuntime';
 
 const RECEPTION_SERVICE_TYPES = [
   'Bảo Dưỡng',
@@ -43,7 +47,7 @@ interface ReceptionTabProps {
   advisors: ServiceAdvisor[];
   advisorRequests: AdvisorPickupRequest[];
   currentUser?: UserAccount;
-  now: Date;
+  now?: Date;
   onAddReceptionEntry: (entry: ReceptionEntry) => Promise<void> | void;
   onUpdateReceptionEntry: (entry: ReceptionEntry) => Promise<void> | void;
   onTransferToAdvisor: (
@@ -53,6 +57,7 @@ interface ReceptionTabProps {
   ) => Promise<void>;
   onRecallFromAdvisor: (entry: ReceptionEntry) => Promise<void>;
   onDeleteReceptionEntry: (id: string) => Promise<void> | void;
+  onOpenTvMode?: () => void;
 }
 
 function getElapsedMinutes(isoTimestamp: string | undefined, now: Date): number {
@@ -61,6 +66,70 @@ function getElapsedMinutes(isoTimestamp: string | undefined, now: Date): number 
   if (Number.isNaN(parsed)) return 0;
   return Math.max(0, Math.floor((now.getTime() - parsed) / 60000));
 }
+
+function getElapsedSecondsFromMs(
+  startIso: string | undefined,
+  endMs: number
+): number {
+  if (!startIso) return 0;
+  const startMs = new Date(startIso).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return 0;
+  return Math.max(0, Math.floor((endMs - startMs) / 1000));
+}
+
+function formatWaitDuration(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+interface LiveWaitTimerProps {
+  createdAt?: string;
+  assignedAt?: string;
+  checkInTime: string;
+  isWaiting: boolean;
+}
+
+const LiveWaitTimer: React.FC<LiveWaitTimerProps> = React.memo(
+  ({ createdAt, assignedAt, checkInTime, isWaiting }) => {
+    const sharedNowMs = useSharedSecondNow(isWaiting);
+    const endMs = isWaiting
+      ? sharedNowMs
+      : assignedAt
+      ? new Date(assignedAt).getTime()
+      : sharedNowMs;
+    const waitSeconds = getElapsedSecondsFromMs(createdAt, endMs);
+    const waitMins = Math.floor(waitSeconds / 60);
+    const waitBadgeClass = !isWaiting
+      ? 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+      : waitMins >= 20
+      ? 'bg-red-50 dark:bg-red-500/15 border-red-200 dark:border-red-500/40 text-red-700 dark:text-red-300'
+      : waitMins >= 10
+      ? 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/40 text-amber-700 dark:text-amber-300'
+      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200';
+
+    return (
+      <div
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-mono font-bold text-xs tabular-nums ${waitBadgeClass}`}
+        title={
+          isWaiting
+            ? `Đang chờ từ lúc ${checkInTime}`
+            : `Tổng thời gian chờ trước khi chuyển Cố Vấn`
+        }
+      >
+        <Clock className="w-3.5 h-3.5 shrink-0 opacity-80" />
+        <span>{formatWaitDuration(waitSeconds)}</span>
+      </div>
+    );
+  }
+);
 
 function inferBadgeType(
   hasAppointment: boolean,
@@ -82,13 +151,16 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   advisors,
   advisorRequests,
   currentUser,
-  now,
+  now: nowProp,
   onAddReceptionEntry,
   onUpdateReceptionEntry,
   onTransferToAdvisor,
   onRecallFromAdvisor,
   onDeleteReceptionEntry,
+  onOpenTvMode,
 }) => {
+  const liveNow = useLiveClock(30000);
+  const now = nowProp ?? liveNow;
   const canCheckIn =
     !currentUser ||
     currentUser.role === 'quan_ly' ||
@@ -100,11 +172,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
 
   const [inputPlate, setInputPlate] = useState('');
   const [matchedAppointment, setMatchedAppointment] = useState<Appointment | null>(null);
+  const [otherDateAppointment, setOtherDateAppointment] = useState<Appointment | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
-  const [isPlateSuggestionsOpen, setIsPlateSuggestionsOpen] = useState(false);
-  const [highlightedSuggestionIdx, setHighlightedSuggestionIdx] = useState(0);
   const plateInputRef = useRef<HTMLInputElement>(null);
-  const plateBoxRef = useRef<HTMLDivElement>(null);
+  const actualTodayStr = getLocalDateString(now);
 
   const [customerName, setCustomerName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -116,6 +187,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   const [cardSlotCode, setCardSlotCode] = useState('0');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formSuccessMessage, setFormSuccessMessage] = useState<string | null>(null);
+  const [formWarningMessage, setFormWarningMessage] = useState<string | null>(null);
   const [editingEntry, setEditingEntry] = useState<ReceptionEntry | null>(null);
 
   useEffect(() => {
@@ -125,12 +197,6 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         !serviceDropdownRef.current.contains(e.target as Node)
       ) {
         setIsServiceMenuOpen(false);
-      }
-      if (
-        plateBoxRef.current &&
-        !plateBoxRef.current.contains(e.target as Node)
-      ) {
-        setIsPlateSuggestionsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -143,9 +209,54 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     return () => clearTimeout(timer);
   }, [formSuccessMessage]);
 
+  useEffect(() => {
+    if (!formWarningMessage) return;
+    const timer = setTimeout(() => setFormWarningMessage(null), 6000);
+    return () => clearTimeout(timer);
+  }, [formWarningMessage]);
+
+  // Concurrency guard: if another staff member transfers or deletes the entry currently being edited,
+  // immediately exit edit mode so saving can never silently revert their transfer back to 'Chờ Tiếp Nhận'.
+  useEffect(() => {
+    if (!editingEntry || isSubmitting) return;
+    const live = receptionEntries.find((e) => e.id === editingEntry.id);
+    if (!live) {
+      setEditingEntry(null);
+      setInputPlate('');
+      setMatchedAppointment(null);
+      setOtherDateAppointment(null);
+      setHasSearched(false);
+      setCustomerName('');
+      setPhoneNumber('');
+      setSelectedAdvisor('');
+      setSelectedServices(['Bảo Dưỡng']);
+      setCardTicketNumber('');
+      setFormWarningMessage(
+        `Phiếu xe ${editingEntry.licensePlate} đã bị xóa bởi nhân viên khác.`
+      );
+      return;
+    }
+    if (live.status !== 'Chờ Tiếp Nhận') {
+      setEditingEntry(null);
+      setInputPlate('');
+      setMatchedAppointment(null);
+      setOtherDateAppointment(null);
+      setHasSearched(false);
+      setCustomerName('');
+      setPhoneNumber('');
+      setSelectedAdvisor('');
+      setSelectedServices(['Bảo Dưỡng']);
+      setCardTicketNumber('');
+      setFormWarningMessage(
+        `Phiếu xe ${live.licensePlate} vừa được chuyển sang Cố Vấn ${live.advisorName || ''} (${live.status}) bởi nhân viên khác.`
+      );
+    }
+  }, [editingEntry, isSubmitting, receptionEntries]);
+
   const [activeRequestAdvisorId, setActiveRequestAdvisorId] = useState<string | null>(null);
   const [rowSelectedAdvisor, setRowSelectedAdvisor] = useState<Record<string, string>>({});
   const [transferringId, setTransferringId] = useState<string | null>(null);
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
 
   const [tableSearch, setTableSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'has_apt' | 'walk_in' | 'transferred'>('all');
@@ -163,6 +274,33 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     return counts;
   }, [receptionEntries]);
 
+  const advisorNameSet = useMemo(() => new Set(advisors.map((a) => a.name)), [advisors]);
+
+  const advisorRequestByName = useMemo(() => {
+    const map = new Map<string, AdvisorPickupRequest>();
+    advisorRequests.forEach((r) => {
+      if (!map.has(r.advisorName)) map.set(r.advisorName, r);
+    });
+    return map;
+  }, [advisorRequests]);
+
+  // O(1) normalized-plate index for instant lookup while typing license plates
+  const preCheckInAppointmentsByPlate = useMemo(() => {
+    const map = new Map<string, Appointment[]>();
+    appointments.forEach((a) => {
+      if (a.status !== 'Chờ Xác Nhận' && a.status !== 'Đã Xác Nhận') return;
+      const key = normalizePlateKey(a.licensePlate);
+      if (key.length < 3) return;
+      const bucket = map.get(key);
+      if (bucket) {
+        bucket.push(a);
+      } else {
+        map.set(key, [a]);
+      }
+    });
+    return map;
+  }, [appointments]);
+
   const priorityRequest: AdvisorPickupRequest | null = useMemo(() => {
     if (advisorRequests.length === 0) return null;
     if (activeRequestAdvisorId) {
@@ -173,6 +311,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
   }, [advisorRequests, activeRequestAdvisorId]);
 
   const duplicateActiveEntry = useMemo(() => {
+    if (isSubmitting) return null;
     const normalized = normalizePlateKey(inputPlate);
     if (normalized.length < 3) return null;
     return (
@@ -183,9 +322,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
           normalizePlateKey(e.licensePlate) === normalized
       ) || null
     );
-  }, [inputPlate, receptionEntries, editingEntry]);
+  }, [isSubmitting, inputPlate, receptionEntries, editingEntry]);
 
   const duplicateActiveTicket = useMemo(() => {
+    if (isSubmitting) return null;
     const ticket = cardTicketNumber.trim().toLowerCase();
     if (!ticket) return null;
     return (
@@ -196,67 +336,19 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
           (e.cardTicketNumber || '').trim().toLowerCase() === ticket
       ) || null
     );
-  }, [cardTicketNumber, receptionEntries, editingEntry]);
-
-  const todayAppointments = useMemo(
-    () =>
-      appointments
-        .filter((a) => a.appointmentDate === currentDate && a.status !== 'Đã Hủy')
-        .sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime)),
-    [appointments, currentDate]
-  );
-
-  const checkedInPlates = useMemo(
-    () =>
-      new Set(
-        receptionEntries.map((e) => e.licensePlate.replace(/[\s.-]/g, '').toLowerCase())
-      ),
-    [receptionEntries]
-  );
-
-  const pendingAppointments = useMemo(
-    () =>
-      todayAppointments.filter(
-        (a) => !checkedInPlates.has(a.licensePlate.replace(/[\s.-]/g, '').toLowerCase())
-      ),
-    [todayAppointments, checkedInPlates]
-  );
-
-  const plateSuggestions = useMemo(() => {
-    const raw = inputPlate.trim();
-    const norm = raw.replace(/[\s.-]/g, '').toLowerCase();
-    if (!norm) {
-      return pendingAppointments.slice(0, 6);
-    }
-    const qLower = raw.toLowerCase();
-    return appointments
-      .filter((a) => {
-        if (a.status === 'Đã Hủy') return false;
-        const plateNorm = a.licensePlate.replace(/[\s.-]/g, '').toLowerCase();
-        const nameMatch = a.customerName.toLowerCase().includes(qLower);
-        const phoneMatch = (a.phoneNumber || '').replace(/\s/g, '').includes(norm);
-        return plateNorm.includes(norm) || nameMatch || phoneMatch;
-      })
-      .sort((a, b) => {
-        const aToday = a.appointmentDate === currentDate ? 0 : 1;
-        const bToday = b.appointmentDate === currentDate ? 0 : 1;
-        if (aToday !== bToday) return aToday - bToday;
-        return a.appointmentTime.localeCompare(b.appointmentTime);
-      })
-      .slice(0, 6);
-  }, [inputPlate, pendingAppointments, appointments, currentDate]);
+  }, [isSubmitting, cardTicketNumber, receptionEntries, editingEntry]);
 
   const handleResetForm = (keepFocus = true) => {
     setEditingEntry(null);
     setInputPlate('');
     setMatchedAppointment(null);
+    setOtherDateAppointment(null);
     setHasSearched(false);
     setCustomerName('');
     setPhoneNumber('');
     setSelectedAdvisor('');
     setSelectedServices(['Bảo Dưỡng']);
     setIsServiceMenuOpen(false);
-    setIsPlateSuggestionsOpen(false);
     setCardTicketNumber('');
     if (keepFocus) {
       setTimeout(() => plateInputRef.current?.focus(), 0);
@@ -271,6 +363,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         ? appointments.find((a) => a.id === entry.appointmentId) || null
         : null
     );
+    setOtherDateAppointment(null);
     setHasSearched(true);
     setCustomerName(entry.customerName === 'KHÁCH HÀNG' ? '' : entry.customerName);
     setPhoneNumber(entry.phoneNumber || '');
@@ -280,7 +373,6 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     );
     setCardTicketNumber(entry.cardTicketNumber || '');
     setIsServiceMenuOpen(false);
-    setIsPlateSuggestionsOpen(false);
     setFormSuccessMessage(null);
     setTimeout(() => plateInputRef.current?.focus(), 0);
   };
@@ -289,52 +381,54 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     const formatted = val.toUpperCase();
     setInputPlate(formatted);
     setFormSuccessMessage(null);
-    setHighlightedSuggestionIdx(0);
-    setIsPlateSuggestionsOpen(!editingEntry);
 
-    if (formatted.trim().length >= 3) {
-      const normalized = formatted.replace(/[\s.-]/g, '').toLowerCase();
-      const exactToday = appointments.find(
-        (a) =>
-          a.appointmentDate === currentDate &&
-          a.status !== 'Đã Hủy' &&
-          a.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === normalized
-      );
-      const anyMatch =
-        exactToday ||
-        appointments.find(
-          (a) =>
-            a.status !== 'Đã Hủy' &&
-            a.licensePlate.replace(/[\s.-]/g, '').toLowerCase() === normalized
-        );
+    const normalized = normalizePlateKey(formatted);
+    const todayStr = getLocalDateString(new Date());
 
-      if (anyMatch) {
-        setMatchedAppointment(anyMatch);
-        setCustomerName(anyMatch.customerName);
-        setPhoneNumber(anyMatch.phoneNumber || '');
-        setSelectedAdvisor(anyMatch.advisorName || '');
+    if (normalized.length >= 3) {
+      const candidates = preCheckInAppointmentsByPlate.get(normalized) || [];
+      const exactToday = candidates.find((a) => a.appointmentDate === todayStr);
+
+      if (exactToday) {
+        setMatchedAppointment(exactToday);
+        setOtherDateAppointment(null);
+        setCustomerName(exactToday.customerName);
+        setPhoneNumber(exactToday.phoneNumber || '');
+        setSelectedAdvisor(exactToday.advisorName || '');
         setSelectedServices(
-          anyMatch.serviceTypes.length > 0 ? anyMatch.serviceTypes : ['Bảo Dưỡng']
+          exactToday.serviceTypes.length > 0 ? exactToday.serviceTypes : ['Bảo Dưỡng']
         );
-        setIsPlateSuggestionsOpen(false);
+        setHasSearched(true);
       } else {
         if (matchedAppointment) {
           setCustomerName('');
           setPhoneNumber('');
+          setSelectedAdvisor('');
           setSelectedServices(['Bảo Dưỡng']);
         }
         setMatchedAppointment(null);
-        setSelectedAdvisor('');
+
+        const upcomingOtherDay =
+          candidates
+            .filter((a) => a.appointmentDate > todayStr)
+            .sort((a, b) =>
+              `${a.appointmentDate} ${a.appointmentTime}`.localeCompare(
+                `${b.appointmentDate} ${b.appointmentTime}`
+              )
+            )[0] || null;
+
+        setOtherDateAppointment(upcomingOtherDay);
+        setHasSearched(normalized.length >= 5);
       }
-      setHasSearched(true);
     } else {
       if (matchedAppointment) {
         setCustomerName('');
         setPhoneNumber('');
+        setSelectedAdvisor('');
         setSelectedServices(['Bảo Dưỡng']);
       }
       setMatchedAppointment(null);
-      setSelectedAdvisor('');
+      setOtherDateAppointment(null);
       setHasSearched(false);
     }
   };
@@ -354,7 +448,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     }
   };
 
-  const submitReception = async (mode: 'queue' | 'transfer') => {
+  const submitReception = async () => {
     if (!canCheckIn || !inputPlate.trim() || isSubmitting) return;
     if (duplicateActiveEntry) return;
 
@@ -363,19 +457,28 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     const ticketNum = cardTicketNumber.trim();
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
+    const actualToday = getLocalDateString(nowDate);
 
     setIsSubmitting(true);
     try {
       if (editingEntry) {
+        const liveEntry = receptionEntries.find((e) => e.id === editingEntry.id);
+        if (!liveEntry || liveEntry.status !== 'Chờ Tiếp Nhận') {
+          setFormWarningMessage(
+            `Phiếu xe ${editingEntry.licensePlate} đã thay đổi trạng thái bởi nhân viên khác. Đã hủy chế độ sửa để tránh ghi đè.`
+          );
+          handleResetForm(false);
+          return;
+        }
         const updatedEntry: ReceptionEntry = {
-          ...editingEntry,
+          ...liveEntry,
           licensePlate: formattedPlate,
           serviceTypes: selectedServices,
           cardTicketNumber: ticketNum,
           customerName: customerName.trim() || 'KHÁCH HÀNG',
           phoneNumber: phoneNumber.trim(),
-          suggestedAdvisorName: chosenAdvisor || editingEntry.suggestedAdvisorName || undefined,
-          badgeType: inferBadgeType(editingEntry.hasAppointment, selectedServices),
+          suggestedAdvisorName: chosenAdvisor,
+          badgeType: inferBadgeType(liveEntry.hasAppointment, selectedServices),
         };
         await onUpdateReceptionEntry(updatedEntry);
         setFormSuccessMessage(`Đã cập nhật phiếu xe ${formattedPlate}`);
@@ -385,7 +488,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
 
       let appointmentTimeStr: string | undefined = undefined;
       if (matchedAppointment) {
-        const [, m, d] = (matchedAppointment.appointmentDate || currentDate).split('-');
+        const [, m, d] = (matchedAppointment.appointmentDate || actualToday).split('-');
         appointmentTimeStr = `${d}/${m} ${matchedAppointment.appointmentTime}`;
       }
 
@@ -394,30 +497,26 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         minute: '2-digit',
       });
 
-      const isDirectTransfer = mode === 'transfer' && Boolean(chosenAdvisor);
-
       const newEntry: ReceptionEntry = {
-        id: `rec-${Date.now()}`,
+        id: `rec-${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         licensePlate: formattedPlate,
         hasAppointment: Boolean(matchedAppointment),
         appointmentId: matchedAppointment?.id,
         appointmentTime: appointmentTimeStr,
         appointmentContent: matchedAppointment?.content || undefined,
-        suggestedAdvisorName: chosenAdvisor || matchedAppointment?.advisorName || undefined,
-        advisorName: isDirectTransfer ? chosenAdvisor : '',
+        suggestedAdvisorName: chosenAdvisor || matchedAppointment?.advisorName || '',
+        advisorName: '',
         cardTicketNumber: ticketNum,
         cardSlotCode: cardSlotCode.trim() || '0',
         serviceTypes: selectedServices,
         customerName: customerName.trim() || 'KHÁCH HÀNG',
         phoneNumber: phoneNumber.trim(),
         checkInTime: checkInTimeStr,
-        checkInDate: currentDate,
-        status: isDirectTransfer ? 'Đang Tiếp Nhận' : 'Chờ Tiếp Nhận',
+        checkInDate: actualToday,
+        status: 'Chờ Tiếp Nhận',
         badgeType: inferBadgeType(Boolean(matchedAppointment), selectedServices),
         priority: matchedAppointment?.priority || '',
         location: matchedAppointment?.location || 'Vũng Tàu',
-        assignedAt: isDirectTransfer ? nowIso : undefined,
-        assignedByName: isDirectTransfer ? currentUser?.fullName || 'Lễ Tân' : undefined,
         notes: '',
         createdAt: nowIso,
       };
@@ -425,11 +524,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
       await onAddReceptionEntry(newEntry);
 
       const ticketLabel = ticketNum ? ` (Thẻ #${ticketNum})` : '';
-      setFormSuccessMessage(
-        isDirectTransfer
-          ? `Đã chuyển thẳng ${formattedPlate}${ticketLabel} → CV ${chosenAdvisor}`
-          : `Đã nhận ${formattedPlate}${ticketLabel} vào hàng chờ`
-      );
+      setFormSuccessMessage(`Đã lưu xe ${formattedPlate}${ticketLabel} vào hàng chờ`);
 
       setCardSlotCode('0');
       handleResetForm(true);
@@ -442,59 +537,13 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
 
   const handleCheckInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editingEntry) {
-      await submitReception('queue');
-    } else if (selectedAdvisor.trim()) {
-      await submitReception('transfer');
-    } else {
-      await submitReception('queue');
-    }
-  };
-
-  const handleQuickSelectAppointment = (apt: Appointment) => {
-    setInputPlate(apt.licensePlate);
-    setMatchedAppointment(apt);
-    setCustomerName(apt.customerName);
-    setPhoneNumber(apt.phoneNumber || '');
-    setSelectedAdvisor(apt.advisorName || '');
-    setSelectedServices(apt.serviceTypes.length > 0 ? apt.serviceTypes : ['Bảo Dưỡng']);
-    setIsServiceMenuOpen(false);
-    setIsPlateSuggestionsOpen(false);
-    setHasSearched(true);
+    await submitReception();
   };
 
   const handlePlateKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Escape') {
-      if (isPlateSuggestionsOpen) {
-        e.preventDefault();
-        setIsPlateSuggestionsOpen(false);
-      } else if (inputPlate) {
-        e.preventDefault();
-        handleResetForm(true);
-      }
-      return;
-    }
-
-    if (!isPlateSuggestionsOpen || plateSuggestions.length === 0) return;
-
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'Escape' && inputPlate) {
       e.preventDefault();
-      setHighlightedSuggestionIdx((prev) => (prev + 1) % plateSuggestions.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setHighlightedSuggestionIdx((prev) =>
-        prev === 0 ? plateSuggestions.length - 1 : prev - 1
-      );
-    } else if (e.key === 'Enter' && !matchedAppointment) {
-      const candidate = plateSuggestions[highlightedSuggestionIdx];
-      if (candidate) {
-        const normInput = inputPlate.replace(/[\s.-]/g, '').toLowerCase();
-        const normCand = candidate.licensePlate.replace(/[\s.-]/g, '').toLowerCase();
-        if (normInput.length > 0 && normCand.includes(normInput) && normCand !== normInput) {
-          e.preventDefault();
-          handleQuickSelectAppointment(candidate);
-        }
-      }
+      handleResetForm(true);
     }
   };
 
@@ -512,6 +561,26 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     }
   };
 
+  const handleRecallClick = async (entry: ReceptionEntry) => {
+    if (busyRowId === entry.id) return;
+    setBusyRowId(entry.id);
+    try {
+      await onRecallFromAdvisor(entry);
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleDeleteClick = async (entryId: string) => {
+    if (busyRowId === entryId) return;
+    setBusyRowId(entryId);
+    try {
+      await onDeleteReceptionEntry(entryId);
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
   const waitingEntries = useMemo(
     () => receptionEntries.filter((e) => e.status === 'Chờ Tiếp Nhận'),
     [receptionEntries]
@@ -523,10 +592,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         (e) =>
           e.status !== 'Chờ Tiếp Nhận' &&
           !isTerminalReceptionStatus(e.status) &&
-          (e.checkInDate === currentDate ||
-            (e.assignedAt ? e.assignedAt.slice(0, 10) === currentDate : false))
+          (e.checkInDate === actualTodayStr ||
+            (e.assignedAt ? e.assignedAt.slice(0, 10) === actualTodayStr : false))
       ),
-    [receptionEntries, currentDate]
+    [receptionEntries, actualTodayStr]
   );
 
   const filteredEntries = useMemo(() => {
@@ -577,10 +646,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
     'w-full h-9 px-3 bg-slate-50 dark:bg-[#182337] border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-900 dark:text-white text-xs placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500';
 
   return (
-    <div className="space-y-4">
+    <div className="flex flex-col gap-3.5 md:h-[calc(100dvh-132px)] md:min-h-[540px]">
       {/* LIVE 2-WAY BANNER: Service Advisors Currently Requesting Vehicles */}
       {advisorRequests.length > 0 && (
-        <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-500/45 rounded-xl p-4 shadow-xs">
+        <div className="shrink-0 bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-500/45 rounded-xl p-4 shadow-xs">
           <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-500/20 border border-amber-300 dark:border-amber-400/40 flex items-center justify-center text-amber-700 dark:text-amber-300">
@@ -596,8 +665,12 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
               canCheckIn &&
               (() => {
                 const targetEntry =
-                  waitingEntries.find((w) => w.advisorName === priorityRequest.advisorName) ||
-                  waitingEntries.find((w) => !w.advisorName) ||
+                  waitingEntries.find(
+                    (w) =>
+                      w.advisorName === priorityRequest.advisorName ||
+                      w.suggestedAdvisorName === priorityRequest.advisorName
+                  ) ||
+                  waitingEntries.find((w) => !w.advisorName && !w.suggestedAdvisorName) ||
                   waitingEntries[0];
                 return (
                   <button
@@ -658,10 +731,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         </div>
       )}
 
-      {/* 2-Column Left/Right Split (active from 768px+): ~30% Left Form | ~70% Right Queue */}
-      <div className="grid grid-cols-1 md:grid-cols-[300px_minmax(0,1fr)] lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)] 2xl:grid-cols-[410px_minmax(0,1fr)] gap-4 items-start">
+      {/* 2-Column Left/Right Split (active from 768px+): Compact Left Form | Expanded Full-Height Right Queue */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[255px_minmax(0,1fr)] lg:grid-cols-[275px_minmax(0,1fr)] xl:grid-cols-[295px_minmax(0,1fr)] 2xl:grid-cols-[310px_minmax(0,1fr)] gap-3.5 items-stretch">
         {/* LEFT PANE: Nhập Thông Tin Xe Vào */}
-        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs md:sticky md:top-4">
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 shadow-xs self-start">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800 mb-3.5">
             <div className="flex items-center gap-2.5 min-w-0">
               <div
@@ -691,6 +764,23 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
             )}
           </div>
 
+          {formWarningMessage && (
+            <div className="mb-3 px-3 py-2 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/40 rounded-lg text-amber-800 dark:text-amber-200 text-xs flex items-start justify-between gap-2">
+              <div className="flex items-start gap-1.5 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span className="font-medium leading-snug">{formWarningMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFormWarningMessage(null)}
+                className="text-amber-700 dark:text-slate-300 hover:text-amber-900 dark:hover:text-white cursor-pointer shrink-0"
+                title="Đóng"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {formSuccessMessage && (
             <div className="mb-3 px-3 py-2 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/40 rounded-lg text-emerald-800 dark:text-emerald-300 text-xs flex items-start justify-between gap-2">
               <div className="flex items-start gap-1.5 min-w-0">
@@ -710,8 +800,8 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
 
           {canCheckIn ? (
             <form onSubmit={handleCheckInSubmit} className="space-y-3">
-              {/* 1. Biển Số Xe + Smart Autocomplete */}
-              <div ref={plateBoxRef} className="relative">
+              {/* 1. Biển Số Xe (Tự động điền khi trùng chính xác biển số đã hẹn) */}
+              <div className="relative">
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
                     Biển Số Xe <span className="text-red-500">*</span>
@@ -732,10 +822,9 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     ref={plateInputRef}
                     type="text"
                     value={inputPlate}
-                    onFocus={() => setIsPlateSuggestionsOpen(true)}
                     onChange={(e) => handlePlateChange(e.target.value)}
                     onKeyDown={handlePlateKeyDown}
-                    placeholder="Gõ biển số hoặc 4 số cuối..."
+                    placeholder="Nhập biển số xe (VD: 72A-833.41)..."
                     required
                     autoComplete="off"
                     className={`w-full h-10 pl-3 pr-9 bg-white dark:bg-[#182337] border-2 rounded-lg text-slate-900 dark:text-white font-mono text-sm sm:text-base font-bold tracking-wider placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:ring-2 transition-colors ${
@@ -757,62 +846,6 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   )}
                 </div>
-
-                {/* Instant Partial-Match Appointment Autocomplete */}
-                {isPlateSuggestionsOpen && plateSuggestions.length > 0 && !matchedAppointment && (
-                  <div className="absolute left-0 right-0 mt-1 z-40 bg-white dark:bg-[#162032] border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden">
-                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                      <span>Lịch hẹn khớp ({plateSuggestions.length})</span>
-                      <span>Enter để chọn</span>
-                    </div>
-                    <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                      {plateSuggestions.map((apt, i) => {
-                        const isHighlighted = i === highlightedSuggestionIdx;
-                        const isCheckedIn = checkedInPlates.has(
-                          apt.licensePlate.replace(/[\s.-]/g, '').toLowerCase()
-                        );
-                        return (
-                          <button
-                            key={apt.id}
-                            type="button"
-                            onMouseEnter={() => setHighlightedSuggestionIdx(i)}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              handleQuickSelectAppointment(apt);
-                            }}
-                            className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                              isHighlighted
-                                ? 'bg-purple-50 dark:bg-purple-600/20'
-                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-mono font-bold text-xs text-slate-900 dark:text-white">
-                                  {apt.licensePlate}
-                                </span>
-                                <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                                  {apt.customerName}
-                                </span>
-                                {isCheckedIn && (
-                                  <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                                    · Đã vào
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                                {apt.advisorName} · {apt.serviceTypes.join(', ')}
-                              </div>
-                            </div>
-                            <span className="shrink-0 font-mono font-bold text-[11px] text-purple-700 dark:text-purple-300 tabular-nums">
-                              {apt.appointmentTime}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
               </div>
 
               {/* 2. Contextual Appointment Match */}
@@ -841,6 +874,20 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                       {matchedAppointment.content}
                     </div>
                   )}
+                </div>
+              )}
+
+              {!matchedAppointment && otherDateAppointment && (
+                <div className="px-2.5 py-2 bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-500/40 rounded-lg text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
+                  Xe có lịch hẹn khác ngày vào{' '}
+                  <strong className="font-mono">
+                    {otherDateAppointment.appointmentTime} ·{' '}
+                    {formatDateVN(otherDateAppointment.appointmentDate)}
+                  </strong>
+                  {otherDateAppointment.advisorName
+                    ? ` (CV: ${otherDateAppointment.advisorName})`
+                    : ''}
+                  . Hôm nay sẽ tiếp nhận như khách vãng lai.
                 </div>
               )}
 
@@ -1023,7 +1070,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
               </div>
 
               {/* 5. Tên Khách Hàng & Số Điện Thoại */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 2xl:grid-cols-2 gap-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                     Tên Khách Hàng
@@ -1051,8 +1098,8 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                 </div>
               </div>
 
-              {/* 6. Model A Zero-Ambiguity Submit Actions */}
-              <div className="pt-1 space-y-2">
+              {/* 6. Submit Action: Always Save to Waiting Queue */}
+              <div className="pt-1">
                 {editingEntry ? (
                   <button
                     type="submit"
@@ -1062,28 +1109,6 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     <Save className="w-4 h-4 shrink-0" />
                     <span>{isSubmitting ? 'Đang lưu...' : 'Lưu Cập Nhật Phiếu Xe'}</span>
                   </button>
-                ) : selectedAdvisor.trim() ? (
-                  <>
-                    <button
-                      type="submit"
-                      disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
-                      className="w-full h-10 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                    >
-                      <Send className="w-4 h-4 shrink-0" />
-                      <span className="truncate">
-                        {isSubmitting ? 'Đang chuyển...' : `Chuyển Thẳng → ${selectedAdvisor.trim()}`}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSubmitting || !inputPlate.trim() || Boolean(duplicateActiveEntry)}
-                      onClick={() => submitReception('queue')}
-                      className="w-full h-9 px-3 bg-slate-100 hover:bg-slate-200 dark:bg-[#182337] dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-semibold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5 shrink-0" />
-                      <span>Chỉ Lưu Vào Hàng Chờ</span>
-                    </button>
-                  </>
                 ) : (
                   <button
                     type="submit"
@@ -1091,7 +1116,7 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                     className="w-full h-10 px-4 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold text-xs sm:text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                   >
                     <Plus className="w-4 h-4 shrink-0" />
-                    <span>{isSubmitting ? 'Đang lưu...' : 'Nhận Xe Vào Hàng Chờ'}</span>
+                    <span>{isSubmitting ? 'Đang lưu...' : 'Lưu Vào Hàng Chờ'}</span>
                   </button>
                 )}
               </div>
@@ -1104,9 +1129,9 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
         </div>
 
         {/* RIGHT PANE: Danh Sách Đang Chờ Tiếp Nhận */}
-        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs flex flex-col min-w-0 md:min-h-[520px]">
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs flex flex-col min-w-0 min-h-[480px] md:min-h-0 md:h-full">
           {/* Header + Filter Tabs + Search */}
-          <div className="px-4 py-3 bg-slate-50/80 dark:bg-[#111928] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2.5">
+          <div className="shrink-0 px-4 py-3 bg-slate-50/80 dark:bg-[#111928] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2.5">
             <div className="flex items-center gap-1.5 min-w-0">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
                 {filterType === 'transferred'
@@ -1153,25 +1178,53 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                   className="w-full pl-8 pr-2.5 py-1.5 bg-white dark:bg-[#172236] border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-900 dark:text-white text-xs placeholder-slate-400 focus:outline-none focus:border-blue-500"
                 />
               </div>
+
+              {/* Dedicated TV Display Board Launchers */}
+              <div className="inline-flex items-center gap-1.5 shrink-0">
+                <a
+                  href="?view=tv_tiep_nhan"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Mở bảng Thông Tin Tiếp Nhận Dịch Vụ ở tab trình duyệt riêng để chiếu lên màn hình TV"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18181B] hover:bg-[#27272A] dark:bg-[#7C4DFF] dark:hover:bg-[#6D3DF5] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  <Tv className="w-3.5 h-3.5 shrink-0" />
+                  <span>Mở Tab TV</span>
+                  <ExternalLink className="w-3 h-3 opacity-75 shrink-0" />
+                </a>
+                {onOpenTvMode && (
+                  <button
+                    type="button"
+                    onClick={onOpenTvMode}
+                    title="Xem ngay bảng TV toàn màn hình tại tab này"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 dark:bg-[#172236] dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>Xem TV</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Adaptive 5-Column Queue Table */}
-          <div className="overflow-x-auto flex-1">
+          {/* Adaptive 8-Column Queue Table (Scrollable with Sticky Header) */}
+          <div className="overflow-auto flex-1 min-h-0">
             <table className="w-full text-left text-xs text-slate-700 dark:text-slate-200">
-              <thead className="bg-slate-50 dark:bg-[#131d30] text-slate-500 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-800 uppercase tracking-wider text-[11px]">
+              <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-[#131d30] text-slate-500 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-800 uppercase tracking-wider text-[11px]">
                 <tr>
                   <th className="py-2.5 px-2 w-8 text-center font-mono">#</th>
                   <th className="py-2.5 px-3">BIỂN SỐ &amp; HẸN</th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">SỐ THẺ</th>
                   <th className="py-2.5 px-3">KHÁCH HÀNG &amp; LOẠI HÌNH</th>
                   <th className="py-2.5 px-3">TRẠNG THÁI</th>
+                  <th className="py-2.5 px-3">CỐ VẤN</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap">THỜI GIAN CHỜ</th>
                   <th className="py-2.5 px-3 text-right">CHUYỂN CỐ VẤN</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
                 {filteredEntries.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-16 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={8} className="py-16 text-center text-slate-500 dark:text-slate-400">
                       {filterType === 'transferred'
                         ? 'Chưa có xe nào được chuyển sang Cố Vấn hôm nay.'
                         : 'Không có xe nào đang chờ tiếp nhận.'}
@@ -1184,17 +1237,14 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                       entry.status === 'Đang Tiếp Nhận' ||
                       entry.status === 'Cố Vấn Đang Tiếp Nhận';
                     const isInProgress = !isWaiting && !isReceiving;
-                    const waitMins = getElapsedMinutes(entry.createdAt, now);
-                    const receivingMins = getElapsedMinutes(
-                      entry.assignedAt || entry.createdAt,
-                      now
-                    );
+                    const receivingMins = isReceiving
+                      ? getElapsedMinutes(entry.assignedAt || entry.createdAt, now)
+                      : 0;
 
                     const defaultRowAdvisor =
                       rowSelectedAdvisor[entry.id] ||
                       entry.advisorName ||
-                      (entry.suggestedAdvisorName &&
-                      advisors.some((a) => a.name === entry.suggestedAdvisorName)
+                      (entry.suggestedAdvisorName && advisorNameSet.has(entry.suggestedAdvisorName)
                         ? entry.suggestedAdvisorName
                         : priorityRequest?.advisorName || advisors[0]?.name || '');
 
@@ -1215,22 +1265,15 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
 
                         {/* Biển số + Giờ vào + Giờ hẹn */}
                         <td className="py-3 px-3 whitespace-nowrap">
-                          <div className="inline-block relative">
-                            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-600 text-white shadow-xs">
-                              {entry.badgeType || entry.hasAppointment ? (
-                                <div className="w-4 h-4 rounded-full bg-white text-purple-700 font-bold text-[10px] flex items-center justify-center shrink-0">
-                                  {entry.badgeType || 'H'}
-                                </div>
-                              ) : null}
-                              <span className="font-mono font-bold text-xs tracking-wider pr-0.5">
-                                {entry.licensePlate}
-                              </span>
-                            </div>
-                            {entry.cardTicketNumber?.trim() && (
-                              <span className="absolute -top-1.5 -right-2 px-1.5 py-0.5 rounded-full bg-red-600 text-white font-mono font-bold text-[10px] shadow-xs border border-white leading-none tabular-nums">
-                                {entry.cardTicketNumber.trim()}
-                              </span>
-                            )}
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-600 text-white shadow-xs">
+                            {entry.badgeType || entry.hasAppointment ? (
+                              <div className="w-4 h-4 rounded-full bg-white text-purple-700 font-bold text-[10px] flex items-center justify-center shrink-0">
+                                {entry.badgeType || 'H'}
+                              </div>
+                            ) : null}
+                            <span className="font-mono font-bold text-xs tracking-wider pr-0.5">
+                              {entry.licensePlate}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5 font-mono tabular-nums">
                             <Clock className="w-3 h-3 shrink-0" />
@@ -1245,6 +1288,17 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                               </span>
                             )}
                           </div>
+                        </td>
+
+                        {/* Cột riêng: Số Thẻ */}
+                        <td className="py-3 px-2.5 text-center whitespace-nowrap">
+                          {entry.cardTicketNumber?.trim() ? (
+                            <span className="inline-flex items-center justify-center min-w-[30px] px-2 py-0.5 rounded-md bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/40 text-red-700 dark:text-red-300 font-mono font-bold text-xs tabular-nums">
+                              {entry.cardTicketNumber.trim()}
+                            </span>
+                          ) : (
+                            <span className="text-slate-300 dark:text-slate-600 font-mono text-xs">—</span>
+                          )}
                         </td>
 
                         {/* Khách hàng + SĐT + Loại hình + Nội dung hẹn */}
@@ -1267,62 +1321,91 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                           )}
                         </td>
 
-                        {/* Trạng thái & Thời gian chờ */}
+                        {/* Trạng thái */}
                         <td className="py-3 px-3 whitespace-nowrap">
                           {isWaiting && (
-                            <div className="space-y-0.5">
-                              <div className="text-amber-700 dark:text-amber-300 font-bold text-[11px]">
-                                Chờ Tiếp Nhận
-                              </div>
-                              {entry.advisorName ? (
-                                <div className="text-[11px] text-blue-600 dark:text-blue-300 font-semibold flex items-center gap-1">
-                                  <UserCheck className="w-3 h-3 shrink-0" />
-                                  <span className="truncate max-w-[105px]">{entry.advisorName}</span>
-                                </div>
-                              ) : entry.suggestedAdvisorName ? (
-                                <div className="text-[10px] text-purple-600 dark:text-purple-300">
-                                  Hẹn: <strong>{entry.suggestedAdvisorName}</strong>
-                                </div>
-                              ) : (
-                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                  CV: <span className="text-amber-700 dark:text-amber-200 font-semibold">Chưa gán</span>
-                                </div>
-                              )}
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                                Chờ {waitMins} phút
-                              </div>
+                            <div className="text-amber-700 dark:text-amber-300 font-bold text-[11px]">
+                              Chờ Tiếp Nhận
                             </div>
                           )}
 
                           {isReceiving && (
-                            <div className="space-y-1">
-                              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-violet-600 text-white font-semibold text-[11px]">
-                                <span>Đang Tiếp Nhận</span>
-                                <span className="font-mono font-bold text-[10px] tabular-nums">
-                                  {receivingMins}p
-                                </span>
-                              </div>
-                              <div className="text-[11px] text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-1">
-                                <UserCheck className="w-3 h-3 text-purple-500" />
-                                <span>{entry.advisorName}</span>
-                              </div>
+                            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-violet-600 text-white font-semibold text-[11px]">
+                              <span>Đang Tiếp Nhận</span>
+                              <span className="font-mono font-bold text-[10px] tabular-nums">
+                                {receivingMins}p
+                              </span>
                             </div>
                           )}
 
                           {isInProgress && (
-                            <div className="space-y-0.5">
-                              <div className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-bold text-[11px]">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>{entry.status}</span>
-                              </div>
-                              <div className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
-                                CV: {entry.advisorName}
-                              </div>
+                            <div className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-bold text-[11px]">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>{entry.status}</span>
                             </div>
                           )}
                         </td>
 
-                        {/* Chuyển Cố Vấn */}
+                        {/* Cột riêng: Cố Vấn */}
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          {isWaiting ? (
+                            canCheckIn ? (
+                              <select
+                                value={defaultRowAdvisor}
+                                onChange={(e) =>
+                                  setRowSelectedAdvisor((prev) => ({
+                                    ...prev,
+                                    [entry.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-full min-w-[145px] max-w-[185px] px-2.5 py-1.5 bg-slate-50 dark:bg-[#172236] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 text-xs font-medium focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30 cursor-pointer"
+                              >
+                                {defaultRowAdvisor && !advisorNameSet.has(defaultRowAdvisor) && (
+                                    <option
+                                      value={defaultRowAdvisor}
+                                      className="bg-white dark:bg-[#111927] text-slate-900 dark:text-slate-100"
+                                    >
+                                      {defaultRowAdvisor}
+                                    </option>
+                                  )}
+                                {advisors.map((adv) => (
+                                  <option
+                                    key={adv.id}
+                                    value={adv.name}
+                                    className="bg-white dark:bg-[#111927] text-slate-900 dark:text-slate-100"
+                                  >
+                                    {adv.name} ({advisorActiveLoad[adv.name] || 0})
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                                {entry.advisorName || entry.suggestedAdvisorName || (
+                                  <span className="text-slate-400 dark:text-slate-500">Chưa gán</span>
+                                )}
+                              </div>
+                            )
+                          ) : (
+                            <div className="text-xs text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-1.5">
+                              <UserCheck className="w-3.5 h-3.5 text-purple-500 shrink-0" />
+                              <span className="truncate max-w-[160px]">
+                                {entry.advisorName || 'Chưa gán'}
+                              </span>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Cột riêng: Thời Gian Chờ (tính từ lúc Lễ Tân nhập xe vào bảng, tách riêng timer không gây re-render bảng) */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          <LiveWaitTimer
+                            createdAt={entry.createdAt}
+                            assignedAt={entry.assignedAt}
+                            checkInTime={entry.checkInTime}
+                            isWaiting={isWaiting}
+                          />
+                        </td>
+
+                        {/* Cột riêng: Nút Chuyển Cố Vấn & Thao tác */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-1.5 flex-wrap">
                             {isWaiting && canCheckIn && (
@@ -1346,54 +1429,22 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                                   </button>
                                 )}
 
-                                <div className="inline-flex items-center gap-1 bg-slate-50 dark:bg-[#172236] border border-slate-200 dark:border-slate-700 rounded-lg p-0.5">
-                                  <select
-                                    value={defaultRowAdvisor}
-                                    onChange={(e) =>
-                                      setRowSelectedAdvisor((prev) => ({
-                                        ...prev,
-                                        [entry.id]: e.target.value,
-                                      }))
-                                    }
-                                    className="bg-transparent text-slate-800 dark:text-slate-200 text-xs px-1.5 py-1 focus:outline-none max-w-[125px] xl:max-w-[155px]"
-                                  >
-                                    {defaultRowAdvisor &&
-                                      !advisors.some((a) => a.name === defaultRowAdvisor) && (
-                                        <option
-                                          value={defaultRowAdvisor}
-                                          className="bg-white dark:bg-[#111927] text-slate-900 dark:text-slate-100"
-                                        >
-                                          {defaultRowAdvisor}
-                                        </option>
-                                      )}
-                                    {advisors.map((adv) => (
-                                      <option
-                                        key={adv.id}
-                                        value={adv.name}
-                                        className="bg-white dark:bg-[#111927] text-slate-900 dark:text-slate-100"
-                                      >
-                                        {adv.name} ({advisorActiveLoad[adv.name] || 0})
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <button
-                                    type="button"
-                                    disabled={!defaultRowAdvisor || transferringId === entry.id}
-                                    onClick={() => {
-                                      const matchingReq = advisorRequests.find(
-                                        (r) => r.advisorName === defaultRowAdvisor
-                                      );
-                                      handleTransferClick(
-                                        entry,
-                                        defaultRowAdvisor,
-                                        matchingReq?.id
-                                      );
-                                    }}
-                                    className="px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs transition-colors cursor-pointer disabled:opacity-40"
-                                  >
-                                    Chuyển
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  disabled={!defaultRowAdvisor || transferringId === entry.id}
+                                  onClick={() => {
+                                    const matchingReq = advisorRequestByName.get(defaultRowAdvisor);
+                                    handleTransferClick(
+                                      entry,
+                                      defaultRowAdvisor,
+                                      matchingReq?.id
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-40"
+                                >
+                                  <Send className="w-3 h-3 shrink-0" />
+                                  <span>Chuyển</span>
+                                </button>
 
                                 <button
                                   type="button"
@@ -1409,9 +1460,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                             {isReceiving && canCheckIn && (
                               <button
                                 type="button"
-                                onClick={() => onRecallFromAdvisor(entry)}
+                                disabled={busyRowId === entry.id}
+                                onClick={() => handleRecallClick(entry)}
                                 title="Thu hồi về hàng chờ Lễ Tân (nếu chuyển nhầm CV)"
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-amber-500/20 text-slate-700 dark:text-slate-300 hover:text-amber-700 dark:hover:text-amber-300 border border-slate-200 dark:border-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-amber-500/20 text-slate-700 dark:text-slate-300 hover:text-amber-700 dark:hover:text-amber-300 border border-slate-200 dark:border-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                               >
                                 <RotateCcw className="w-3 h-3" />
                                 <span>Thu hồi</span>
@@ -1427,9 +1479,10 @@ export const ReceptionTab: React.FC<ReceptionTabProps> = ({
                             {canDelete && isWaiting && (
                               <button
                                 type="button"
-                                onClick={() => onDeleteReceptionEntry(entry.id)}
+                                disabled={busyRowId === entry.id || transferringId === entry.id}
+                                onClick={() => handleDeleteClick(entry.id)}
                                 title="Xóa khỏi hàng chờ"
-                                className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                                className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>

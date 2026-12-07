@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Appointment } from '../types/appointment';
 import { MORNING_SLOTS, AFTERNOON_SLOTS, SERVICE_BAYS } from '../data/mockData';
 import {
@@ -20,6 +20,11 @@ import {
   isSlotInPast,
   timeToMinutes,
 } from '../utils/timeSlots';
+import { useLiveClock } from '../hooks/useWorkshopRuntime';
+
+const MORNING_SLOT_SET = new Set(MORNING_SLOTS);
+const AFTERNOON_SLOT_SET = new Set(AFTERNOON_SLOTS);
+const ALL_SHIFT_SLOTS = [...MORNING_SLOTS, ...AFTERNOON_SLOTS];
 
 interface TimelineGridProps {
   currentDate: string; // YYYY-MM-DD
@@ -132,8 +137,10 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
   onDateChange,
   onSelectSlot,
   onEditAppointment,
-  now = new Date(),
+  now: nowProp,
 }) => {
+  const liveNow = useLiveClock(30000);
+  const now = nowProp ?? liveNow;
   const [hoveredAppointment, setHoveredAppointment] = useState<Appointment | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
   const [showCancelledDrawer, setShowCancelledDrawer] = useState(false);
@@ -161,18 +168,74 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
     onDateChange(addDaysToDateString(currentDate, 1));
   };
 
-  const dayAppointments = appointments.filter((apt) => apt.appointmentDate === currentDate);
-  const activeDayAppointments = dayAppointments.filter((apt) => apt.status !== 'Đã Hủy');
-  const cancelledDayAppointments = dayAppointments
-    .filter((apt) => apt.status === 'Đã Hủy')
-    .sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime));
+  const {
+    activeDayAppointments,
+    cancelledDayAppointments,
+    morningCount,
+    afternoonCount,
+    bayTotalCounts,
+    morningBayMap,
+    afternoonBayMap,
+    occupiedCellMap,
+  } = useMemo(() => {
+    const active: Appointment[] = [];
+    const cancelled: Appointment[] = [];
+    let morning = 0;
+    let afternoon = 0;
+    const totals = new Map<string, number>();
+    const morningMap = new Map<string, Appointment[]>();
+    const afternoonMap = new Map<string, Appointment[]>();
+    const occupied = new Map<string, Appointment>();
 
-  const morningCount = activeDayAppointments.filter((a) =>
-    MORNING_SLOTS.includes(a.appointmentTime)
-  ).length;
-  const afternoonCount = activeDayAppointments.filter((a) =>
-    AFTERNOON_SLOTS.includes(a.appointmentTime)
-  ).length;
+    for (const apt of appointments) {
+      if (apt.appointmentDate !== currentDate) continue;
+      if (apt.status === 'Đã Hủy') {
+        cancelled.push(apt);
+        continue;
+      }
+      active.push(apt);
+      totals.set(apt.bayId, (totals.get(apt.bayId) || 0) + 1);
+
+      const isMorning = MORNING_SLOT_SET.has(apt.appointmentTime);
+      const isAfternoon = !isMorning && AFTERNOON_SLOT_SET.has(apt.appointmentTime);
+      if (isMorning) {
+        morning++;
+        const bucket = morningMap.get(apt.bayId);
+        if (bucket) bucket.push(apt);
+        else morningMap.set(apt.bayId, [apt]);
+      } else if (isAfternoon) {
+        afternoon++;
+        const bucket = afternoonMap.get(apt.bayId);
+        if (bucket) bucket.push(apt);
+        else afternoonMap.set(apt.bayId, [apt]);
+      }
+
+      const startMin = timeToMinutes(apt.appointmentTime);
+      if (startMin >= 0) {
+        const endMin = startMin + (apt.durationMinutes || 30);
+        const shiftSlots = isMorning ? MORNING_SLOTS : isAfternoon ? AFTERNOON_SLOTS : ALL_SHIFT_SLOTS;
+        for (const slot of shiftSlots) {
+          const slotMin = timeToMinutes(slot);
+          if (slotMin >= startMin && slotMin < endMin) {
+            occupied.set(`${apt.bayId}__${slot}`, apt);
+          }
+        }
+      }
+    }
+
+    cancelled.sort((a, b) => a.appointmentTime.localeCompare(b.appointmentTime));
+
+    return {
+      activeDayAppointments: active,
+      cancelledDayAppointments: cancelled,
+      morningCount: morning,
+      afternoonCount: afternoon,
+      bayTotalCounts: totals,
+      morningBayMap: morningMap,
+      afternoonBayMap: afternoonMap,
+      occupiedCellMap: occupied,
+    };
+  }, [appointments, currentDate]);
 
   const getTooltipStatusStyle = (status: string) => {
     switch (status) {
@@ -205,19 +268,6 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
     return { leftPercent, widthPercent, startIndex, spanCount, effectiveSpan };
   };
 
-  const findOccupyingAppointment = (bayApts: Appointment[], slot: string): Appointment | null => {
-    const slotMin = timeToMinutes(slot);
-    if (slotMin < 0) return null;
-    return (
-      bayApts.find((apt) => {
-        const startMin = timeToMinutes(apt.appointmentTime);
-        if (startMin < 0) return false;
-        const endMin = startMin + (apt.durationMinutes || 30);
-        return slotMin >= startMin && slotMin < endMin;
-      }) || null
-    );
-  };
-
   const morningLivePercent = isToday ? getShiftLiveLinePercent(now, '08:00', '11:30') : null;
   const lunchLivePercent = isToday ? getShiftLiveLinePercent(now, '11:30', '13:00') : null;
   const afternoonLivePercent = isToday ? getShiftLiveLinePercent(now, '13:00', '16:30') : null;
@@ -227,7 +277,8 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
     vehicleCount: number,
     slots: string[],
     livePercent: number | null,
-    keyPrefix: string
+    keyPrefix: string,
+    shiftBayMap: Map<string, Appointment[]>
   ) => (
     <div className="flex flex-col relative min-w-0">
       {/* Shift Header Row (36px) */}
@@ -284,9 +335,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
       {/* Bay Rows */}
       <div className="flex flex-col">
         {SERVICE_BAYS.map((bay, rowIdx) => {
-          const bayApts = activeDayAppointments.filter(
-            (a) => a.bayId === bay.id && slots.includes(a.appointmentTime)
-          );
+          const bayApts = shiftBayMap.get(bay.id) || [];
           const isLastRow = rowIdx === SERVICE_BAYS.length - 1;
           const isRowHovered = hoveredBayId === bay.id;
 
@@ -306,7 +355,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
               {/* Background Time Cells */}
               {slots.map((slot, idx) => {
                 const slotLocked = isSlotInPast(currentDate, slot, now);
-                const occupyingApt = findOccupyingAppointment(bayApts, slot);
+                const occupyingApt = occupiedCellMap.get(`${bay.id}__${slot}`) || null;
                 const canBookCell = !slotLocked && !occupyingApt && canCreate;
                 const isHalfHour = slot.endsWith(':30');
 
@@ -541,7 +590,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             {SERVICE_BAYS.map((bay, rowIdx) => {
               const isLastRow = rowIdx === SERVICE_BAYS.length - 1;
               const isRowHovered = hoveredBayId === bay.id;
-              const bayCount = activeDayAppointments.filter((a) => a.bayId === bay.id).length;
+              const bayCount = bayTotalCounts.get(bay.id) || 0;
 
               return (
                 <div
@@ -587,7 +636,8 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             morningCount,
             MORNING_SLOTS,
             morningLivePercent,
-            'morning'
+            'morning',
+            morningBayMap
           )}
 
           {/* Column 3: Seamless Lunch Break Divider (Nghỉ Trưa) */}
@@ -630,7 +680,8 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
             afternoonCount,
             AFTERNOON_SLOTS,
             afternoonLivePercent,
-            'afternoon'
+            'afternoon',
+            afternoonBayMap
           )}
         </div>
       </div>
